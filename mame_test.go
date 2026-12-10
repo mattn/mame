@@ -200,6 +200,13 @@ func TestEval(t *testing.T) {
 		{"8>>1<5", nil, 1},
 		{"x=3; x<<2", nil, 12},
 		{"x=64; x>>x>>1", nil, 0},
+		{"x=5; -x", nil, -5},
+		{"x=5; --x", nil, 5},
+		{"x=3; -(x+2)", nil, -5},
+		{"x=1.5; -x < 0", nil, 1},
+		{"1<<64", nil, 0},
+		{"-8>>64", nil, -1},
+		{"8>>64", nil, 0},
 	}
 
 	for _, tt := range tests {
@@ -249,6 +256,7 @@ func TestEvalFloatStorage(t *testing.T) {
 		{`x = 0.0`, 0},
 		{`x = 1.5 + 2.5`, 4},
 		{`x = 10.0 / 4.0`, 2.5},
+		{`y = 1.5; x = -y`, -1.5},
 	}
 	for _, tt := range tests {
 		t.Run(tt.expr, func(t *testing.T) {
@@ -342,6 +350,12 @@ func TestCompile(t *testing.T) {
 		{"println(4<<1==8)", nil, 1},
 		{"println(8>>1<5)", nil, 1},
 		{"x=3; println(x<<2)", nil, 12},
+		{"x=5; println(-x)", nil, -5},
+		{"x=5; println(--x)", nil, 5},
+		{"x=3; println(-(x+2))", nil, -5},
+		{"println(1<<64)", nil, 0},
+		{"println(-8>>64)", nil, -1},
+		{"println(8>>64)", nil, 0},
 	}
 
 	tmpDir := t.TempDir()
@@ -449,6 +463,7 @@ func TestCompileString(t *testing.T) {
 		{`println(10.0 / 4.0)`, "2.5\n"},
 		{`println(str(3.14))`, "3.14000000000000012\n"},
 		{`x = 1.25; println(x)`, "1.25\n"},
+		{`x = 1.5; println(-x)`, "-1.5\n"},
 	}
 
 	tmpDir := t.TempDir()
@@ -535,6 +550,11 @@ func TestEvalPanic(t *testing.T) {
 		{`1 << 1.5`, "invalid operand types"},
 		{`"a" << 1`, "invalid operand types"},
 		{`1 << -1`, "negative shift amount"},
+		{`1 >> -1`, "negative shift amount"},
+		{`x = "a"; -x`, "invalid operand types"},
+		{`len(123)`, "len() expects a string"},
+		{`panic(123)`, "panic() expects a string"},
+		{`arg("1")`, "invalid operand types"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.expr, func(t *testing.T) {
@@ -573,6 +593,12 @@ func TestCompilePanic(t *testing.T) {
 		{`println("a" == "b")`, "invalid operand types"},
 		{`println(1.5 << 1)`, "invalid operand types"},
 		{`println(1 >> 1.5)`, "invalid operand types"},
+		{`println(1 << -1)`, "negative shift amount"},
+		{`println(1 >> -1)`, "negative shift amount"},
+		{`x = "a"; println(-x)`, "invalid operand types"},
+		{`println(len(123))`, "invalid operand types"},
+		{`panic(123)`, "invalid operand types"},
+		{`println(arg("1"))`, "invalid operand types"},
 	}
 	tmpDir := t.TempDir()
 	for _, tt := range tests {
@@ -625,6 +651,114 @@ func TestCompilePanic(t *testing.T) {
 			}
 			if !strings.Contains(stderr.String(), tt.want) {
 				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tt.want)
+			}
+		})
+	}
+}
+
+func compileAndRun(t *testing.T, tmpDir, src string, args ...string) (string, string, error) {
+	t.Helper()
+	compiler := NewCompiler(src)
+	compiler.Lex()
+	var buf bytes.Buffer
+	if err := compiler.Compile(&buf); err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	asmFile := filepath.Join(tmpDir, "prog.s")
+	objFile := filepath.Join(tmpDir, "prog.o")
+	exeFile := filepath.Join(tmpDir, "prog")
+	if runtime.GOOS == "windows" {
+		exeFile += ".exe"
+	}
+	defer func() {
+		os.Remove(asmFile)
+		os.Remove(objFile)
+		os.Remove(exeFile)
+	}()
+	if err := os.WriteFile(asmFile, buf.Bytes(), 0644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if out, err := exec.Command("as", "-64", asmFile, "-o", objFile).CombinedOutput(); err != nil {
+		t.Fatalf("as failed: %v\n%s", err, out)
+	}
+	ldArgs := []string{objFile, "-o", exeFile}
+	if runtime.GOOS == "windows" {
+		ldArgs = append(ldArgs, "-lkernel32", "-lshell32", "-ladvapi32")
+	}
+	if out, err := exec.Command("ld", ldArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("ld failed: %v\n%s", err, out)
+	}
+	cmd := exec.Command(exeFile, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+func TestEvalCompileMatch(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		args []string
+	}{
+		{"arith_and_unary", `x = 7; y = 2.5; println(-x); println(--x); println(-(x + 3)); println(-y); println(-y + x)`, nil},
+		{"shifts", `println(1 << 4); println(256 >> 3); println(-8 >> 1); println(1 << 64); println(-8 >> 64); println(8 >> 64)`, nil},
+		{"control_flow", `i = 0; s = 0; while i < 10 { i = i + 1; if i == 6 { break }; s = s + i }; println(s)`, nil},
+		{"types_and_conv", `a = str(42); b = str(-3.5); println(a); println(b); println(len(a)); println(int(a) + 1); println(float(b) * 2)`, nil},
+		{"args", `println(narg()); i = 1; while i <= narg() { print(arg(i)); print(":"); println(len(arg(i))); i = i + 1 }`, []string{"hello", "123", "ほげ"}},
+	}
+
+	tmpDir := t.TempDir()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var evalOut bytes.Buffer
+			ec := NewCompiler(tt.src)
+			ec.out = &evalOut
+			ec.Lex()
+			ec.Eval(tt.args...)
+
+			compOut, compErr, err := compileAndRun(t, tmpDir, tt.src, tt.args...)
+			if err != nil {
+				t.Fatalf("compileAndRun failed: %v\nstderr=%s", err, compErr)
+			}
+			if evalOut.String() != compOut {
+				t.Errorf("eval/compile mismatch:\neval:    %q\ncompile: %q", evalOut.String(), compOut)
+			}
+		})
+	}
+
+	// Cross-check deterministic example programs.
+	examples := []struct {
+		file string
+		args []string
+	}{
+		{"examples/fizzbuzz.mame", []string{"20"}},
+		{"examples/fib.mame", []string{"10"}},
+		{"examples/gcd.mame", []string{"48", "18"}},
+		{"examples/factorial.mame", []string{"10"}},
+		{"examples/mandelbrot_float.mame", nil},
+	}
+	for _, ex := range examples {
+		t.Run(ex.file, func(t *testing.T) {
+			b, err := os.ReadFile(ex.file)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", ex.file, err)
+			}
+			src := string(b)
+
+			var evalOut bytes.Buffer
+			ec := NewCompiler(src)
+			ec.out = &evalOut
+			ec.Lex()
+			ec.Eval(ex.args...)
+
+			compOut, compErr, err := compileAndRun(t, tmpDir, src, ex.args...)
+			if err != nil {
+				t.Fatalf("compileAndRun(%s) failed: %v\nstderr=%s", ex.file, err, compErr)
+			}
+			if evalOut.String() != compOut {
+				t.Errorf("%s eval/compile mismatch:\neval:\n%s\ncompile:\n%s", ex.file, evalOut.String(), compOut)
 			}
 		})
 	}

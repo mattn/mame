@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -30,9 +31,18 @@ type Compiler struct {
 	usesRand       bool
 	usesPanic      bool
 	usesOpTypeErr  bool
+	usesNegShift   bool
 	strLits        []string
 	labelCnt       int
 	loopEndLabels  []int
+	out            io.Writer
+}
+
+func (c *Compiler) evalOut() io.Writer {
+	if c.out != nil {
+		return c.out
+	}
+	return os.Stdout
 }
 
 type breakSignal struct{}
@@ -123,7 +133,11 @@ func (c *Compiler) evalExpr(e Expr) Value {
 	case *FloatLit:
 		return floatVal(e.Value)
 	case *ArgRef:
-		idx := c.evalExpr(e.Index).I
+		idxVal := c.evalExpr(e.Index)
+		if idxVal.Tag != TagInt {
+			panic("invalid operand types")
+		}
+		idx := idxVal.I
 		if idx < 1 || idx > len(c.args) {
 			panic(fmt.Sprintf("arg(%d) not provided", idx))
 		}
@@ -141,11 +155,11 @@ func (c *Compiler) evalExpr(e Expr) Value {
 			v := c.evalExpr(e.Args[0])
 			switch v.Tag {
 			case TagStr:
-				fmt.Print(v.S)
+				fmt.Fprint(c.evalOut(), v.S)
 			case TagFloat:
-				fmt.Print(formatFloatMame(v.F))
+				fmt.Fprint(c.evalOut(), formatFloatMame(v.F))
 			default:
-				fmt.Print(v.I)
+				fmt.Fprint(c.evalOut(), v.I)
 			}
 			return v
 		case "println":
@@ -155,11 +169,11 @@ func (c *Compiler) evalExpr(e Expr) Value {
 			v := c.evalExpr(e.Args[0])
 			switch v.Tag {
 			case TagStr:
-				fmt.Println(v.S)
+				fmt.Fprintln(c.evalOut(), v.S)
 			case TagFloat:
-				fmt.Println(formatFloatMame(v.F))
+				fmt.Fprintln(c.evalOut(), formatFloatMame(v.F))
 			default:
-				fmt.Println(v.I)
+				fmt.Fprintln(c.evalOut(), v.I)
 			}
 			return v
 		case "int":
@@ -243,6 +257,19 @@ func (c *Compiler) evalExpr(e Expr) Value {
 		panic(fmt.Sprintf("unknown function: %s", e.Name))
 	case *StrLit:
 		return strVal(e.Value)
+	case *UnaryOp:
+		v := c.evalExpr(e.X)
+		if e.Op != TOK_MINUS {
+			panic("unknown unary op")
+		}
+		switch v.Tag {
+		case TagInt:
+			return intVal(-v.I)
+		case TagFloat:
+			return floatVal(-v.F)
+		default:
+			panic("invalid operand types")
+		}
 	case *BinOp:
 		l := c.evalExpr(e.L)
 		r := c.evalExpr(e.R)
@@ -405,6 +432,11 @@ func (c *Compiler) Compile(w io.Writer) error {
 	c.vars = map[string]bool{}
 	c.strLits = nil
 	c.labelCnt = 0
+	c.usesPanic = false
+	c.usesOpTypeErr = false
+	c.usesNegShift = false
+	c.usesRand = false
+	c.usesPrintFloat = false
 
 	if runtime.GOOS == "windows" {
 		return c.compileWindows(w)

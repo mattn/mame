@@ -151,9 +151,13 @@ func (c *Compiler) emitExpr(w io.Writer, e Expr) {
 		write(w, fmt.Sprintf("  movabsq $0x%x, %%rax", bits), fmt.Sprintf("Float bits: %g", e.Value))
 		write(w, "  pushq %rax", "Push value")
 	case *ArgRef:
+		c.usesPanic = true
+		c.usesOpTypeErr = true
 		c.emitExpr(w, e.Index)
 		write(w, "  popq %rdi", "idx -> arg1")
-		write(w, "  addq $8, %rsp", "Discard tag")
+		write(w, "  popq %r10", "Pop tag")
+		write(w, "  testq %r10, %r10", "Index == INT?")
+		write(w, "  jnz __op_type_err")
 		write(w, "  call __arg_get", "argv[idx] -> heap obj ptr in RAX")
 		write(w, "  pushq $1", "Tag = STR")
 		write(w, "  pushq %rax", "Push heap obj ptr")
@@ -320,13 +324,36 @@ func (c *Compiler) emitBinOpInt(w io.Writer, op TokenType) {
 		write(w, "  idivq %rcx")
 		write(w, "  movq %rdx, %rax")
 	case TOK_SHL:
+		c.usesNegShift = true
+		id := c.labelCnt
+		c.labelCnt++
 		write(w, "  movq %rax, %rcx", "shift count -> rcx")
+		write(w, "  testq %rcx, %rcx", "shift count < 0?")
+		write(w, "  js __neg_shift")
+		write(w, "  cmpq $64, %rcx", "shift count >= 64?")
+		write(w, fmt.Sprintf("  jae .Lshl_zero_%d", id))
 		write(w, "  shlq %cl, %rbx", "L << R")
 		write(w, "  movq %rbx, %rax")
+		write(w, fmt.Sprintf("  jmp .Lshl_done_%d", id))
+		write(w, fmt.Sprintf(".Lshl_zero_%d:", id))
+		write(w, "  xorq %rax, %rax")
+		write(w, fmt.Sprintf(".Lshl_done_%d:", id))
 	case TOK_SHR:
+		c.usesNegShift = true
+		id := c.labelCnt
+		c.labelCnt++
 		write(w, "  movq %rax, %rcx", "shift count -> rcx")
+		write(w, "  testq %rcx, %rcx", "shift count < 0?")
+		write(w, "  js __neg_shift")
+		write(w, "  cmpq $64, %rcx", "shift count >= 64?")
+		write(w, fmt.Sprintf("  jae .Lshr_clamp_%d", id))
 		write(w, "  sarq %cl, %rbx", "L >> R (arithmetic)")
 		write(w, "  movq %rbx, %rax")
+		write(w, fmt.Sprintf("  jmp .Lshr_done_%d", id))
+		write(w, fmt.Sprintf(".Lshr_clamp_%d:", id))
+		write(w, "  sarq $63, %rbx", "Sign-fill for shift >= 64")
+		write(w, "  movq %rbx, %rax")
+		write(w, fmt.Sprintf(".Lshr_done_%d:", id))
 	case TOK_EQ:
 		c.emitCmpSet(w, "sete", "L == R")
 	case TOK_NE:
@@ -455,9 +482,13 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		if len(e.Args) != 1 {
 			panic(fmt.Sprintf("len takes 1 arg, got %d", len(e.Args)))
 		}
+		c.usesPanic = true
+		c.usesOpTypeErr = true
 		c.emitExpr(w, e.Args[0])
 		write(w, "  popq %rax", "Pop heap obj ptr")
-		write(w, "  addq $8, %rsp", "Discard tag")
+		write(w, "  popq %r10", "Pop tag")
+		write(w, "  cmpq $1, %r10", "Tag == STR?")
+		write(w, "  jne __op_type_err")
 		write(w, "  movq 8(%rax), %rax", "len from header")
 		write(w, "  pushq $0", "Tag = INT")
 		write(w, "  pushq %rax", "Push len")
@@ -476,9 +507,12 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 			panic(fmt.Sprintf("panic takes 1 arg, got %d", len(e.Args)))
 		}
 		c.usesPanic = true
+		c.usesOpTypeErr = true
 		c.emitExpr(w, e.Args[0])
 		write(w, "  popq %rax", "Pop heap obj ptr")
-		write(w, "  addq $8, %rsp", "Discard tag")
+		write(w, "  popq %r10", "Pop tag")
+		write(w, "  cmpq $1, %r10", "Tag == STR?")
+		write(w, "  jne __op_type_err")
 		if runtime.GOOS == "windows" {
 			write(w, "  movq 8(%rax), %rdx", "len -> arg2")
 			write(w, "  leaq 16(%rax), %rcx", "bytes -> arg1")
@@ -1069,6 +1103,13 @@ func (c *Compiler) emitPanic(w io.Writer) {
 			write(w, "  jmp __panic", "Tail-call panic")
 			write(w, "")
 		}
+		if c.usesNegShift {
+			write(w, "__neg_shift:")
+			write(w, "  leaq .Lerr_negshift(%rip), %rcx", "Buffer")
+			write(w, "  movq $21, %rdx", "Length")
+			write(w, "  jmp __panic", "Tail-call panic")
+			write(w, "")
+		}
 		return
 	}
 	write(w, "__panic:")
@@ -1094,6 +1135,13 @@ func (c *Compiler) emitPanic(w io.Writer) {
 	if c.usesOpTypeErr {
 		write(w, "__op_type_err:")
 		write(w, "  leaq .Lerr_optype(%rip), %rdi", "Buffer")
+		write(w, "  movq $21, %rsi", "Length")
+		write(w, "  jmp __panic", "Tail-call panic")
+		write(w, "")
+	}
+	if c.usesNegShift {
+		write(w, "__neg_shift:")
+		write(w, "  leaq .Lerr_negshift(%rip), %rdi", "Buffer")
 		write(w, "  movq $21, %rsi", "Length")
 		write(w, "  jmp __panic", "Tail-call panic")
 		write(w, "")
@@ -1417,7 +1465,7 @@ func (c *Compiler) emitRand(w io.Writer) {
 }
 
 func (c *Compiler) emitData(w io.Writer) {
-	if len(c.strLits) == 0 && !c.usesPrintStr && !c.usesArg && !c.usesPanic && !c.usesStrToFloat && !c.usesFloatRender() && !c.usesOpTypeErr {
+	if len(c.strLits) == 0 && !c.usesPrintStr && !c.usesArg && !c.usesPanic && !c.usesStrToFloat && !c.usesFloatRender() && !c.usesOpTypeErr && !c.usesNegShift {
 		return
 	}
 	write(w, ".data")
@@ -1442,6 +1490,10 @@ func (c *Compiler) emitData(w io.Writer) {
 	if c.usesOpTypeErr {
 		write(w, ".Lerr_optype:")
 		write(w, `.ascii "invalid operand types"`)
+	}
+	if c.usesNegShift {
+		write(w, ".Lerr_negshift:")
+		write(w, `.ascii "negative shift amount"`)
 	}
 	if c.usesStrToFloat {
 		write(w, ".Lerr_float:")
