@@ -265,6 +265,19 @@ func (c *Compiler) emitUnaryOp(w io.Writer, e *UnaryOp) {
 		write(w, "  pushq %rax")
 		return
 	}
+	if e.Op == TOK_BITNOT {
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.emitExpr(w, e.X)
+		write(w, "  popq %rax", "X payload")
+		write(w, "  popq %r10", "X tag")
+		write(w, "  testq %r10, %r10", "INT?")
+		write(w, "  jnz __op_type_err")
+		write(w, "  notq %rax", "Bitwise NOT")
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq %rax")
+		return
+	}
 	if e.Op != TOK_MINUS {
 		panic("unknown unary op")
 	}
@@ -369,6 +382,8 @@ func (c *Compiler) emitBinOp(w io.Writer, e *BinOp) {
 		write(w, "  jmp __op_type_err", "% requires both INT")
 	} else if e.Op == TOK_SHL || e.Op == TOK_SHR {
 		write(w, "  jmp __op_type_err", "shift requires both INT")
+	} else if e.Op == TOK_BITAND || e.Op == TOK_BITOR || e.Op == TOK_BITXOR {
+		write(w, "  jmp __op_type_err", "bitwise op requires both INT")
 	} else {
 		write(w, "  cmpq $1, %r9")
 		write(w, "  je __op_type_err")
@@ -457,6 +472,12 @@ func (c *Compiler) emitBinOpInt(w io.Writer, op TokenType) {
 		write(w, "  sarq $63, %rbx", "Sign-fill for shift >= 64")
 		write(w, "  movq %rbx, %rax")
 		write(w, fmt.Sprintf(".Lshr_done_%d:", id))
+	case TOK_BITAND:
+		write(w, "  andq %rbx, %rax", "L & R")
+	case TOK_BITOR:
+		write(w, "  orq %rbx, %rax", "L | R")
+	case TOK_BITXOR:
+		write(w, "  xorq %rbx, %rax", "L ^ R")
 	case TOK_EQ:
 		c.emitCmpSet(w, "sete", "L == R")
 	case TOK_NE:
