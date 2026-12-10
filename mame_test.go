@@ -876,6 +876,53 @@ func TestEvalCompileMatch(t *testing.T) {
 		{"bitwise_literals", `a = 0b1100_1010; b = 0x0f; println(a & b); println(a | b); println(a ^ b); println(~a); println('Z' - 'A' + 1)`, nil},
 		{"multiarg_and_math", `println(); println("res:", abs(-7), abs(-2.5), min(3, 5), max(1.5, 2), sqrt(9), floor(-3.2), ceil(3.2)); print("a", 1, "b"); println()`, nil},
 		{"strings", `a = "hello"; b = a + " " + "world"; println(b, len(b), b == "hello world", "abc" < "abd", "ab" < "abc"); println(substr(b, 6, 5), substr(b, 6), index(b, "wor"), index(b, "zzz")); println(byte(a, 0), chr(65) + chr('あ'))`, nil},
+		{"user_funcs_and_recursion", `
+G = 100
+func add(a, b) {
+  return a + b
+}
+func fib(n) {
+  if n <= 1 { return n }
+  return fib(n - 1) + fib(n - 2)
+}
+func is_even(n) {
+  if n == 0 { return 1 }
+  return is_odd(n - 1)
+}
+func is_odd(n) {
+  if n == 0 { return 0 }
+  return is_even(n - 1)
+}
+func local_shadow(n) {
+  i = 0
+  s = 0
+  for i = 1; i <= n; i += 1 {
+    s += i
+  }
+  return s + G
+}
+func greet(name) {
+  return "hi, " + name + "!"
+}
+func noop() {
+  x = 1
+}
+func early() {
+  return
+  return 99
+}
+func read_arg1() {
+  return arg(1)
+}
+i = 42
+println(add(3, 4), add(1.5, 2.5))
+println(fib(10))
+println(is_even(10), is_odd(10), is_odd(7))
+println(local_shadow(5), i)
+println(greet("mame"))
+println(noop(), early())
+println(read_arg1(), narg())
+`, []string{"from_arg"}},
 	}
 
 	tmpDir := t.TempDir()
@@ -965,6 +1012,10 @@ func TestErrorLineCol(t *testing.T) {
 			{"x = 1\n  break", "2:3: break outside of loop"},
 			{"x = 1\n  continue", "2:3: continue outside of loop"},
 			{"x = 1\n  foo(1)", "2:3: unknown function: foo"},
+			{"return 1", "1:1: return outside of function"},
+			{"func f(a, b) { return a + b }\nf(1)", "2:1: f takes 2 args, got 1"},
+			{"func println(x) { return x }", "1:6: cannot redefine builtin function: println"},
+			{"func f() {}\nfunc f() {}", "2:6: duplicate function declaration: f"},
 		}
 		for _, tt := range tests {
 			c := NewCompiler(tt.src)

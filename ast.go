@@ -62,6 +62,18 @@ type ContinueStmt struct {
 	Line int
 	Col  int
 }
+type ReturnStmt struct {
+	Value Expr
+	Line  int
+	Col   int
+}
+type FuncDecl struct {
+	Name   string
+	Params []string
+	Body   []Stmt
+	Line   int
+	Col    int
+}
 
 func (*AssignStmt) stmtNode()   {}
 func (*ExprStmt) stmtNode()     {}
@@ -70,8 +82,63 @@ func (*WhileStmt) stmtNode()    {}
 func (*ForStmt) stmtNode()      {}
 func (*BreakStmt) stmtNode()    {}
 func (*ContinueStmt) stmtNode() {}
+func (*ReturnStmt) stmtNode()   {}
 
-type Program struct{ Stmts []Stmt }
+type Program struct {
+	Funcs []*FuncDecl
+	Stmts []Stmt
+}
+
+func isBuiltinName(name string) bool {
+	switch name {
+	case "arg", "narg", "int", "float", "str", "len", "print", "println", "panic", "rand",
+		"abs", "min", "max", "sqrt", "floor", "ceil",
+		"substr", "index", "byte", "chr",
+		"readline", "read_file", "write_file":
+		return true
+	}
+	return false
+}
+
+// collectFuncLocals returns the ordered list of local variable names for fn
+// (parameters first, followed by any variables assigned anywhere in fn.Body).
+func collectFuncLocals(fn *FuncDecl) []string {
+	seen := map[string]bool{}
+	var order []string
+	add := func(name string) {
+		if !seen[name] {
+			seen[name] = true
+			order = append(order, name)
+		}
+	}
+	for _, p := range fn.Params {
+		add(p)
+	}
+	var walk func(stmts []Stmt)
+	walk = func(stmts []Stmt) {
+		for _, s := range stmts {
+			switch s := s.(type) {
+			case *AssignStmt:
+				add(s.Name)
+			case *IfStmt:
+				walk(s.Then)
+				walk(s.Else)
+			case *WhileStmt:
+				walk(s.Body)
+			case *ForStmt:
+				if s.Init != nil {
+					walk([]Stmt{s.Init})
+				}
+				walk(s.Body)
+				if s.Post != nil {
+					walk([]Stmt{s.Post})
+				}
+			}
+		}
+	}
+	walk(fn.Body)
+	return order
+}
 
 func (c *Compiler) Parse() *Program {
 	prog, err := c.ParseErr()
@@ -99,6 +166,7 @@ func (c *Compiler) ParseErr() (prog *Program, err error) {
 	c.usesPrint = false
 	c.usesPrintStr = false
 	prog = &Program{}
+	seenFuncs := map[string]bool{}
 	for {
 		for c.peek().Type == TOK_SEMI {
 			c.consume(TOK_SEMI)
@@ -106,10 +174,47 @@ func (c *Compiler) ParseErr() (prog *Program, err error) {
 		if c.peek().Type == TOK_EOF {
 			break
 		}
+		if c.peek().Type == TOK_IDENT && c.peek().Name == "func" {
+			fn := c.parseFuncDecl()
+			if isBuiltinName(fn.Name) {
+				c.errorAt(fn.Line, fn.Col, "cannot redefine builtin function: %s", fn.Name)
+			}
+			if seenFuncs[fn.Name] {
+				c.errorAt(fn.Line, fn.Col, "duplicate function declaration: %s", fn.Name)
+			}
+			seenFuncs[fn.Name] = true
+			prog.Funcs = append(prog.Funcs, fn)
+			continue
+		}
 		prog.Stmts = append(prog.Stmts, c.parseStmt())
 	}
 	c.program = prog
 	return prog, nil
+}
+
+func (c *Compiler) parseFuncDecl() *FuncDecl {
+	c.consume(TOK_IDENT) // "func"
+	nameTok := c.consume(TOK_IDENT)
+	c.consume(TOK_LPAREN)
+	var params []string
+	seenParam := map[string]bool{}
+	if c.peek().Type != TOK_RPAREN {
+		ptok := c.consume(TOK_IDENT)
+		params = append(params, ptok.Name)
+		seenParam[ptok.Name] = true
+		for c.peek().Type == TOK_COMMA {
+			c.consume(TOK_COMMA)
+			ptok := c.consume(TOK_IDENT)
+			if seenParam[ptok.Name] {
+				c.errorAt(ptok.Line, ptok.Col, "duplicate parameter name: %s", ptok.Name)
+			}
+			params = append(params, ptok.Name)
+			seenParam[ptok.Name] = true
+		}
+	}
+	c.consume(TOK_RPAREN)
+	body := c.parseBlock()
+	return &FuncDecl{Name: nameTok.Name, Params: params, Body: body, Line: nameTok.Line, Col: nameTok.Col}
 }
 
 func compoundAssignOp(t TokenType) (TokenType, bool) {
@@ -175,6 +280,15 @@ func (c *Compiler) parseStmt() Stmt {
 	if c.peek().Type == TOK_IDENT && c.peek().Name == "continue" {
 		tok := c.consume(TOK_IDENT)
 		return &ContinueStmt{Line: tok.Line, Col: tok.Col}
+	}
+	if c.peek().Type == TOK_IDENT && c.peek().Name == "return" {
+		tok := c.consume(TOK_IDENT)
+		var val Expr
+		next := c.peek().Type
+		if next != TOK_SEMI && next != TOK_RBRACE && next != TOK_EOF {
+			val = c.parseExpr()
+		}
+		return &ReturnStmt{Value: val, Line: tok.Line, Col: tok.Col}
 	}
 	return c.parseSimpleStmt()
 }

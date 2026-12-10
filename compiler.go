@@ -18,10 +18,15 @@ type Compiler struct {
 	pos            int
 	tokens         []Token
 	tokenPos       int
-	program        *Program
-	vars           map[string]bool
-	varValues      map[string]Value
-	args           []string
+	program            *Program
+	vars               map[string]bool
+	varValues          map[string]Value
+	funcs              map[string]*FuncDecl
+	funcLocals         map[string][]string
+	callStack          []map[string]Value
+	curFunc            string
+	localOffsets       map[string]int
+	args               []string
 	usesArg        bool
 	usesPrint      bool
 	usesPrintStr   bool
@@ -63,6 +68,11 @@ func (c *Compiler) evalOut() io.Writer {
 
 type breakSignal struct{ line, col int }
 type continueSignal struct{ line, col int }
+type returnSignal struct {
+	val  Value
+	line int
+	col  int
+}
 
 func (c *Compiler) usesHeap() bool {
 	return c.usesArg || c.usesIntToStr || c.usesFloatToStr || c.usesStrConcat || c.usesStrSubstr || c.usesChr || c.usesReadline || c.usesReadFile
@@ -94,6 +104,13 @@ func (c *Compiler) EvalErr(args ...string) (ret int, err error) {
 		}
 	}
 	c.varValues = map[string]Value{}
+	c.funcs = map[string]*FuncDecl{}
+	c.funcLocals = map[string][]string{}
+	for _, fn := range c.program.Funcs {
+		c.funcs[fn.Name] = fn
+		c.funcLocals[fn.Name] = collectFuncLocals(fn)
+	}
+	c.callStack = nil
 	c.args = args
 	c.inReader = nil
 	var result Value
@@ -104,6 +121,8 @@ func (c *Compiler) EvalErr(args ...string) (ret int, err error) {
 				err = &CompileError{Line: v.line, Col: v.col, Message: "break outside of loop"}
 			case continueSignal:
 				err = &CompileError{Line: v.line, Col: v.col, Message: "continue outside of loop"}
+			case returnSignal:
+				err = &CompileError{Line: v.line, Col: v.col, Message: "return outside of function"}
 			case *CompileError:
 				err = v
 			case string:
@@ -125,7 +144,11 @@ func (c *Compiler) evalStmt(s Stmt) Value {
 	switch s := s.(type) {
 	case *AssignStmt:
 		v := c.evalExpr(s.Value)
-		c.varValues[s.Name] = v
+		if len(c.callStack) > 0 {
+			c.callStack[len(c.callStack)-1][s.Name] = v
+		} else {
+			c.varValues[s.Name] = v
+		}
 		return v
 	case *ExprStmt:
 		return c.evalExpr(s.X)
@@ -203,6 +226,12 @@ func (c *Compiler) evalStmt(s Stmt) Value {
 		panic(breakSignal{line: s.Line, col: s.Col})
 	case *ContinueStmt:
 		panic(continueSignal{line: s.Line, col: s.Col})
+	case *ReturnStmt:
+		var v Value
+		if s.Value != nil {
+			v = c.evalExpr(s.Value)
+		}
+		panic(returnSignal{val: v, line: s.Line, col: s.Col})
 	}
 	panic("unknown stmt")
 }
@@ -226,6 +255,12 @@ func (c *Compiler) evalExpr(e Expr) Value {
 	case *NargExpr:
 		return intVal(len(c.args))
 	case *VarRef:
+		if len(c.callStack) > 0 {
+			frame := c.callStack[len(c.callStack)-1]
+			if v, ok := frame[e.Name]; ok {
+				return v
+			}
+		}
 		return c.varValues[e.Name]
 	case *CallExpr:
 		switch e.Name {
@@ -541,6 +576,40 @@ func (c *Compiler) evalExpr(e Expr) Value {
 			}
 			return intVal(len(cv.S))
 		}
+		if fn, ok := c.funcs[e.Name]; ok {
+			if len(e.Args) != len(fn.Params) {
+				c.errorAt(e.Line, e.Col, "%s takes %d args, got %d", e.Name, len(fn.Params), len(e.Args))
+			}
+			argVals := make([]Value, len(e.Args))
+			for i, a := range e.Args {
+				argVals[i] = c.evalExpr(a)
+			}
+			frame := make(map[string]Value, len(c.funcLocals[fn.Name]))
+			for _, name := range c.funcLocals[fn.Name] {
+				frame[name] = intVal(0)
+			}
+			for i, p := range fn.Params {
+				frame[p] = argVals[i]
+			}
+			c.callStack = append(c.callStack, frame)
+			var retVal Value
+			func() {
+				defer func() {
+					c.callStack = c.callStack[:len(c.callStack)-1]
+					if r := recover(); r != nil {
+						if rs, ok := r.(returnSignal); ok {
+							retVal = rs.val
+							return
+						}
+						panic(r)
+					}
+				}()
+				for _, st := range fn.Body {
+					c.evalStmt(st)
+				}
+			}()
+			return retVal
+		}
 		c.errorAt(e.Line, e.Col, "unknown function: %s", e.Name)
 	case *StrLit:
 		return strVal(e.Value)
@@ -796,6 +865,12 @@ func (c *Compiler) Compile(w io.Writer) (err error) {
 		}
 	}()
 	c.vars = map[string]bool{}
+	c.funcs = map[string]*FuncDecl{}
+	for _, fn := range c.program.Funcs {
+		c.funcs[fn.Name] = fn
+	}
+	c.curFunc = ""
+	c.localOffsets = nil
 	c.strLits = nil
 	c.labelCnt = 0
 	c.loopEndLabels = nil
