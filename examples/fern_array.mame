@@ -1,0 +1,54 @@
+# Barnsley fern buffered in an array (cf. fern.mame which had to recompute the
+# IFS for every cell before arrays existed). Plots 10,000 points in a single pass.
+# Usage: mame run examples/fern_array.mame
+
+W = 50
+H = 26
+K = 10000
+
+buf = array(W * H)
+x = 0.0
+y = 0.0
+seed = 12345
+
+for i = 0; i < K; i += 1 {
+  seed = (seed * 1103515245 + 12345) & 0x7fff_ffff
+  pick = seed % 100
+  if pick < 1 {
+    nx = 0.0
+    ny = 0.16 * y
+  } else if pick < 86 {
+    nx = 0.85 * x + 0.04 * y
+    ny = -0.04 * x + 0.85 * y + 1.6
+  } else if pick < 93 {
+    nx = 0.20 * x - 0.26 * y
+    ny = 0.23 * x + 0.22 * y + 1.6
+  } else {
+    nx = -0.15 * x + 0.28 * y
+    ny = 0.26 * x + 0.24 * y + 0.44
+  }
+  x = nx
+  y = ny
+  col = floor((x + 2.2) * float(W) / 4.9)
+  row = H - 1 - floor(y * float(H) / 10.0)
+  if col >= 0 && col < W && row >= 0 && row < H {
+    buf[row * W + col] += 1
+  }
+}
+
+for r = 0; r < H; r += 1 {
+  line = ""
+  for c = 0; c < W; c += 1 {
+    hits = buf[r * W + c]
+    if hits == 0 {
+      line += " "
+    } else if hits < 4 {
+      line += "."
+    } else if hits < 12 {
+      line += "+"
+    } else {
+      line += "#"
+    }
+  }
+  println(line)
+}

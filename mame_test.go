@@ -997,6 +997,13 @@ println(m)
 		{"examples/gcd.mame", []string{"48", "18"}},
 		{"examples/factorial.mame", []string{"10"}},
 		{"examples/mandelbrot_float.mame", nil},
+		{"examples/quicksort.mame", nil},
+		{"examples/sieve.mame", []string{"50"}},
+		{"examples/life.mame", []string{"3"}},
+		{"examples/caesar.mame", []string{"Hello, Mame!", "13"}},
+		{"examples/bitops.mame", nil},
+		{"examples/wc.mame", []string{"README.md"}},
+		{"examples/fern_array.mame", nil},
 	}
 	for _, ex := range examples {
 		t.Run(ex.file, func(t *testing.T) {

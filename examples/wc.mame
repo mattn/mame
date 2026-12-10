@@ -1,0 +1,45 @@
+# Mini wc (lines, words, bytes) using read_file(), readline(), byte(), and char literals.
+# Usage:
+#   mame run examples/wc.mame README.md
+#   printf "hello world\nmame\n" | mame run examples/wc.mame
+
+func is_space(b) {
+  return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func count_text(s) {
+  lines = 0
+  words = 0
+  in_word = 0
+  for i = 0; i < len(s); i += 1 {
+    b = byte(s, i)
+    if b == '\n' {
+      lines += 1
+    }
+    if is_space(b) {
+      in_word = 0
+    } else if !in_word {
+      in_word = 1
+      words += 1
+    }
+  }
+  return [lines, words, len(s)]
+}
+
+if narg() > 0 {
+  path = arg(1)
+  content = read_file(path)
+  res = count_text(content)
+  println(res[0], res[1], res[2], path)
+} else {
+  all = ""
+  for {
+    line = readline()
+    if len(line) == 0 {
+      break
+    }
+    all += line + "\n"
+  }
+  res = count_text(all)
+  println(res[0], res[1], res[2])
+}

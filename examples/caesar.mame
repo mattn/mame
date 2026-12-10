@@ -1,0 +1,34 @@
+# Caesar cipher using byte(), chr(), character literals, logic ops, and string concat.
+# Usage: mame run examples/caesar.mame [text] [shift]
+
+func caesar(s, shift) {
+  k = (shift % 26 + 26) % 26
+  out = ""
+  for i = 0; i < len(s); i += 1 {
+    b = byte(s, i)
+    if b >= 'A' && b <= 'Z' {
+      out += chr('A' + (b - 'A' + k) % 26)
+    } else if b >= 'a' && b <= 'z' {
+      out += chr('a' + (b - 'a' + k) % 26)
+    } else {
+      out += chr(b)
+    }
+  }
+  return out
+}
+
+text = "Hello, Mame!"
+shift = 13
+if narg() >= 1 {
+  text = arg(1)
+}
+if narg() >= 2 {
+  shift = int(arg(2))
+}
+
+enc = caesar(text, shift)
+dec = caesar(enc, -shift)
+println("plain:  ", text)
+println("encoded:", enc)
+println("decoded:", dec)
+println("match:  ", dec == text)

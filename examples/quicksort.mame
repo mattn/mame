@@ -1,0 +1,44 @@
+# In-place recursive quicksort using user-defined functions and arrays.
+# Usage: mame run examples/quicksort.mame [n1 n2 ...]
+
+func swap(a, i, j) {
+  tmp = a[i]
+  a[i] = a[j]
+  a[j] = tmp
+}
+
+func partition(a, lo, hi) {
+  pivot = a[hi]
+  i = lo
+  for j = lo; j < hi; j += 1 {
+    if a[j] <= pivot {
+      swap(a, i, j)
+      i += 1
+    }
+  }
+  swap(a, i, hi)
+  return i
+}
+
+func quicksort(a, lo, hi) {
+  if lo >= hi {
+    return
+  }
+  p = partition(a, lo, hi)
+  quicksort(a, lo, p - 1)
+  quicksort(a, p + 1, hi)
+}
+
+nums = [42, 7, 19, -3, 100, 7, 0, 23, -15, 8]
+if narg() > 0 {
+  nums = []
+  for i = 1; i <= narg(); i += 1 {
+    push(nums, int(arg(i)))
+  }
+}
+
+println("before:", nums)
+if len(nums) > 1 {
+  quicksort(nums, 0, len(nums) - 1)
+}
+println("after: ", nums)
