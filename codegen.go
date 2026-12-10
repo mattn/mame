@@ -74,12 +74,17 @@ func (c *Compiler) emitProgram(w io.Writer) {
 func (c *Compiler) emitStmt(w io.Writer, s Stmt) {
 	switch s := s.(type) {
 	case *AssignStmt:
-		c.vars[s.Name] = true
 		c.emitExpr(w, s.Value)
 		write(w, "  popq %rax", "Pop payload")
 		write(w, "  popq %rbx", "Pop tag")
-		write(w, fmt.Sprintf("  movq %%rbx, var_%s(%%rip)", s.Name), "Store tag")
-		write(w, fmt.Sprintf("  movq %%rax, var_%s+8(%%rip)", s.Name), "Store payload")
+		if off, ok := c.localOffsets[s.Name]; ok {
+			write(w, fmt.Sprintf("  movq %%rbx, %d(%%rbp)", off), "Store local tag "+s.Name)
+			write(w, fmt.Sprintf("  movq %%rax, %d(%%rbp)", off+8), "Store local payload "+s.Name)
+		} else {
+			c.vars[s.Name] = true
+			write(w, fmt.Sprintf("  movq %%rbx, var_%s(%%rip)", s.Name), "Store tag")
+			write(w, fmt.Sprintf("  movq %%rax, var_%s+8(%%rip)", s.Name), "Store payload")
+		}
 	case *ExprStmt:
 		c.emitExpr(w, s.X)
 		write(w, "  addq $16, %rsp", "Discard stmt result")
@@ -101,6 +106,76 @@ func (c *Compiler) emitStmt(w io.Writer, s Stmt) {
 		}
 		lbl := c.loopContinueLabels[len(c.loopContinueLabels)-1]
 		write(w, fmt.Sprintf("  jmp %s", lbl), "continue")
+	case *ReturnStmt:
+		if c.curFunc == "" {
+			c.errorAt(s.Line, s.Col, "return outside of function")
+		}
+		if s.Value != nil {
+			c.emitExpr(w, s.Value)
+			write(w, "  popq %rax", "Return payload")
+			write(w, "  popq %rdx", "Return tag")
+		} else {
+			write(w, "  xorq %rdx, %rdx", "Tag = INT")
+			write(w, "  xorq %rax, %rax", "Return 0")
+		}
+		write(w, fmt.Sprintf("  jmp .Lfn_ret_%s", c.curFunc), "return")
+	}
+}
+
+func (c *Compiler) emitUserFuncs(w io.Writer) {
+	for _, fn := range c.program.Funcs {
+		locals := collectFuncLocals(fn)
+		c.curFunc = fn.Name
+		c.localOffsets = make(map[string]int, len(locals))
+		for i, name := range locals {
+			c.localOffsets[name] = -16 * (i + 1)
+		}
+		savedEnd := c.loopEndLabels
+		savedCont := c.loopContinueLabels
+		c.loopEndLabels = nil
+		c.loopContinueLabels = nil
+
+		write(w, fmt.Sprintf("fn_%s:", fn.Name))
+		write(w, "  pushq %rbp")
+		write(w, "  movq %rsp, %rbp")
+		frameSize := len(locals) * 16
+		if frameSize > 0 {
+			write(w, fmt.Sprintf("  subq $%d, %%rsp", frameSize), "Allocate local slots")
+		}
+		// Copy parameters from caller stack into local slots.
+		// Caller pushed arg_0..arg_{K-1} (each 16B: tag at +8, payload at +0).
+		// arg_i payload sits at 16 + 16*(K-1-i)(%rbp), tag at +8 above it.
+		k := len(fn.Params)
+		for i, p := range fn.Params {
+			srcPayload := 16 + 16*(k-1-i)
+			srcTag := srcPayload + 8
+			dst := c.localOffsets[p]
+			write(w, fmt.Sprintf("  movq %d(%%rbp), %%rax", srcTag), "Param tag "+p)
+			write(w, fmt.Sprintf("  movq %%rax, %d(%%rbp)", dst))
+			write(w, fmt.Sprintf("  movq %d(%%rbp), %%rax", srcPayload), "Param payload "+p)
+			write(w, fmt.Sprintf("  movq %%rax, %d(%%rbp)", dst+8))
+		}
+		// Zero-initialize non-parameter locals to INT 0.
+		for i := k; i < len(locals); i++ {
+			dst := c.localOffsets[locals[i]]
+			write(w, fmt.Sprintf("  movq $0, %d(%%rbp)", dst), "Init local "+locals[i])
+			write(w, fmt.Sprintf("  movq $0, %d(%%rbp)", dst+8))
+		}
+		for _, st := range fn.Body {
+			c.emitStmt(w, st)
+		}
+		write(w, "  xorq %rdx, %rdx", "Default return tag = INT")
+		write(w, "  xorq %rax, %rax", "Default return 0")
+		write(w, fmt.Sprintf(".Lfn_ret_%s:", fn.Name))
+		write(w, "  movq %rbp, %rsp")
+		write(w, "  popq %rbp")
+		write(w, "  ret")
+		write(w, "")
+
+		c.loopEndLabels = savedEnd
+		c.loopContinueLabels = savedCont
+		c.curFunc = ""
+		c.localOffsets = nil
 	}
 }
 
@@ -228,17 +303,25 @@ func (c *Compiler) emitExpr(w io.Writer, e Expr) {
 		if runtime.GOOS == "windows" {
 			write(w, "  movq argc_storage(%rip), %rax", "argc")
 		} else {
-			write(w, "  movq (%rbp), %rax", "argc")
+			write(w, "  movq argv_base(%rip), %rax", "argv base")
+			write(w, "  movq (%rax), %rax", "argc")
 		}
 		write(w, "  decq %rax", "Exclude program name")
 		write(w, "  pushq $0", "Tag = INT")
 		write(w, "  pushq %rax", "Push narg")
 	case *VarRef:
-		c.vars[e.Name] = true
-		write(w, fmt.Sprintf("  movq var_%s(%%rip), %%rbx", e.Name), "Load tag")
-		write(w, fmt.Sprintf("  movq var_%s+8(%%rip), %%rax", e.Name), "Load payload")
-		write(w, "  pushq %rbx", "Push tag")
-		write(w, "  pushq %rax", "Push payload")
+		if off, ok := c.localOffsets[e.Name]; ok {
+			write(w, fmt.Sprintf("  movq %d(%%rbp), %%rbx", off), "Load local tag "+e.Name)
+			write(w, fmt.Sprintf("  movq %d(%%rbp), %%rax", off+8), "Load local payload "+e.Name)
+			write(w, "  pushq %rbx", "Push tag")
+			write(w, "  pushq %rax", "Push payload")
+		} else {
+			c.vars[e.Name] = true
+			write(w, fmt.Sprintf("  movq var_%s(%%rip), %%rbx", e.Name), "Load tag")
+			write(w, fmt.Sprintf("  movq var_%s+8(%%rip), %%rax", e.Name), "Load payload")
+			write(w, "  pushq %rbx", "Push tag")
+			write(w, "  pushq %rax", "Push payload")
+		}
 	case *CallExpr:
 		c.emitCall(w, e)
 	case *StrLit:
@@ -1012,6 +1095,21 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		}
 		return
 	default:
+		if fn, ok := c.funcs[e.Name]; ok {
+			if len(e.Args) != len(fn.Params) {
+				c.errorAt(e.Line, e.Col, "%s takes %d args, got %d", e.Name, len(fn.Params), len(e.Args))
+			}
+			for _, arg := range e.Args {
+				c.emitExpr(w, arg)
+			}
+			write(w, fmt.Sprintf("  call fn_%s", fn.Name))
+			if len(e.Args) > 0 {
+				write(w, fmt.Sprintf("  addq $%d, %%rsp", len(e.Args)*16), "Pop args")
+			}
+			write(w, "  pushq %rdx", "Push return tag")
+			write(w, "  pushq %rax", "Push return payload")
+			return
+		}
 		c.errorAt(e.Line, e.Col, "unknown function: %s", e.Name)
 	}
 }
@@ -1110,12 +1208,15 @@ func (c *Compiler) compileLinux(w io.Writer) error {
 	write(w, ".globl _start")
 	write(w, "")
 	write(w, "_start:")
-	write(w, "  movq %rsp, %rbp", "Save argv base")
+	if c.usesArg {
+		write(w, "  movq %rsp, argv_base(%rip)", "Save argv base")
+	}
 	c.emitProgram(w)
 	write(w, "  movq $60, %rax", "Syscall: exit")
 	write(w, "  xorq %rdi, %rdi", "Exit code: 0")
 	write(w, "  syscall", "Call kernel")
 	write(w, "")
+	c.emitUserFuncs(w)
 	c.emitStrToInt(w)
 	c.emitStrToFloat(w)
 	c.emitArgGet(w)
@@ -1133,6 +1234,10 @@ func (c *Compiler) compileLinux(w io.Writer) error {
 	c.emitRand(w)
 	c.emitData(w)
 	write(w, ".bss")
+	if c.usesArg {
+		write(w, "argv_base:")
+		write(w, ".space 8", "Saved initial RSP (argc/argv)")
+	}
 	if c.usesPrint || c.usesFloatRender() {
 		write(w, "buffer:")
 		write(w, fmt.Sprintf(".space %d", numericBufSize()), "buffer for number")
@@ -1157,6 +1262,7 @@ func (c *Compiler) compileWindows(w io.Writer) error {
 	write(w, "  xorq %rcx, %rcx", "Exit code 0")
 	write(w, "  call ExitProcess", "Exit")
 	write(w, "")
+	c.emitUserFuncs(w)
 	c.emitStrToInt(w)
 	c.emitStrToFloat(w)
 	c.emitArgGet(w)
@@ -1438,11 +1544,12 @@ func (c *Compiler) emitArgGet(w io.Writer) {
 	write(w, "__arg_get:")
 	write(w, "  cmpq $1, %rdi", "idx >= 1?")
 	write(w, "  jl __arg_oob", "out of range")
-	write(w, "  movq (%rbp), %rax", "argc")
+	write(w, "  movq argv_base(%rip), %r11", "argv base")
+	write(w, "  movq (%r11), %rax", "argc")
 	write(w, "  cmpq %rax, %rdi", "idx < argc?")
 	write(w, "  jge __arg_oob", "out of range")
 	write(w, "  incq %rdi", "N+1 (skip argc slot in argv frame)")
-	write(w, "  movq (%rbp,%rdi,8), %rsi", "argv[N] (UTF-8 ptr)")
+	write(w, "  movq (%r11,%rdi,8), %rsi", "argv[N] (UTF-8 ptr)")
 	write(w, "  movq %rsi, %rcx", "Walk from start")
 	write(w, "__arg_get_len:")
 	write(w, "  cmpb $0, (%rcx)", "Null byte?")
