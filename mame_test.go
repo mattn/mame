@@ -1260,3 +1260,29 @@ println(y + 1)
 		}
 	})
 }
+
+func TestHeapGrowthAndReuse(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Allocate well past the 1 MiB initial BSS heap via both string doubling
+	// and dynamic array growth (which also exercises freelist reuse).
+	src := `
+sentinel = 987654321
+s = "0123456789abcdef"
+for i = 0; i < 17; i += 1 {
+  s = s + s
+}
+a = []
+for i = 0; i < 100000; i += 1 {
+  push(a, i)
+}
+println(len(s), len(a), a[0], a[99999], sentinel)
+`
+	compOut, compErr, err := compileAndRun(t, tmpDir, src)
+	if err != nil {
+		t.Fatalf("compileAndRun failed: %v\nstderr=%s", err, compErr)
+	}
+	want := "2097152 100000 0 99999 987654321\n"
+	if compOut != want {
+		t.Errorf("heap growth output = %q, want %q", compOut, want)
+	}
+}
