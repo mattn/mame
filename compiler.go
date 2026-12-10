@@ -50,6 +50,7 @@ type Compiler struct {
 	usesReadFile       bool
 	usesWriteFile      bool
 	usesIOErr          bool
+	usesArray          bool
 	strLits            []string
 	labelCnt           int
 	loopEndLabels      []string
@@ -75,7 +76,7 @@ type returnSignal struct {
 }
 
 func (c *Compiler) usesHeap() bool {
-	return c.usesArg || c.usesIntToStr || c.usesFloatToStr || c.usesStrConcat || c.usesStrSubstr || c.usesChr || c.usesReadline || c.usesReadFile
+	return c.usesArg || c.usesIntToStr || c.usesFloatToStr || c.usesStrConcat || c.usesStrSubstr || c.usesChr || c.usesReadline || c.usesReadFile || c.usesArray
 }
 
 func (c *Compiler) usesFloatRender() bool {
@@ -149,6 +150,22 @@ func (c *Compiler) evalStmt(s Stmt) Value {
 		} else {
 			c.varValues[s.Name] = v
 		}
+		return v
+	case *IndexAssignStmt:
+		target := c.evalExpr(s.Target)
+		idx := c.evalExpr(s.Index)
+		if target.Tag != TagArray || idx.Tag != TagInt {
+			panic("invalid operand types")
+		}
+		elems := *target.Arr
+		if idx.I < 0 || idx.I >= len(elems) {
+			panic("index out of range")
+		}
+		v := c.evalExpr(s.Value)
+		if s.Op != 0 {
+			v = evalBinOpValues(s.Op, elems[idx.I], v)
+		}
+		elems[idx.I] = v
 		return v
 	case *ExprStmt:
 		return c.evalExpr(s.X)
@@ -262,20 +279,30 @@ func (c *Compiler) evalExpr(e Expr) Value {
 			}
 		}
 		return c.varValues[e.Name]
+	case *ArrayLit:
+		elems := make([]Value, len(e.Elems))
+		for i, el := range e.Elems {
+			elems[i] = c.evalExpr(el)
+		}
+		return arrayVal(elems)
+	case *IndexExpr:
+		target := c.evalExpr(e.Target)
+		idx := c.evalExpr(e.Index)
+		if target.Tag != TagArray || idx.Tag != TagInt {
+			panic("invalid operand types")
+		}
+		elems := *target.Arr
+		if idx.I < 0 || idx.I >= len(elems) {
+			panic("index out of range")
+		}
+		return elems[idx.I]
 	case *CallExpr:
 		switch e.Name {
 		case "print":
 			var last Value
 			for _, arg := range e.Args {
 				v := c.evalExpr(arg)
-				switch v.Tag {
-				case TagStr:
-					fmt.Fprint(c.evalOut(), v.S)
-				case TagFloat:
-					fmt.Fprint(c.evalOut(), formatFloatMame(v.F))
-				default:
-					fmt.Fprint(c.evalOut(), v.I)
-				}
+				fmt.Fprint(c.evalOut(), formatValueMame(v))
 				last = v
 			}
 			return last
@@ -286,14 +313,7 @@ func (c *Compiler) evalExpr(e Expr) Value {
 					fmt.Fprint(c.evalOut(), " ")
 				}
 				v := c.evalExpr(arg)
-				switch v.Tag {
-				case TagStr:
-					fmt.Fprint(c.evalOut(), v.S)
-				case TagFloat:
-					fmt.Fprint(c.evalOut(), formatFloatMame(v.F))
-				default:
-					fmt.Fprint(c.evalOut(), v.I)
-				}
+				fmt.Fprint(c.evalOut(), formatValueMame(v))
 				last = v
 			}
 			fmt.Fprintln(c.evalOut())
@@ -350,13 +370,17 @@ func (c *Compiler) evalExpr(e Expr) Value {
 			panic("str(): unknown tag")
 		case "len":
 			if len(e.Args) != 1 {
-				panic(fmt.Sprintf("len takes 1 arg, got %d", len(e.Args)))
+				c.errorAt(e.Line, e.Col, "len takes 1 arg, got %d", len(e.Args))
 			}
 			v := c.evalExpr(e.Args[0])
-			if v.Tag != TagStr {
-				panic("len() expects a string")
+			switch v.Tag {
+			case TagStr:
+				return intVal(len(v.S))
+			case TagArray:
+				return intVal(len(*v.Arr))
+			default:
+				panic("len() expects a string or array")
 			}
-			return intVal(len(v.S))
 		case "panic":
 			if len(e.Args) != 1 {
 				panic(fmt.Sprintf("panic takes 1 arg, got %d", len(e.Args)))
@@ -575,6 +599,45 @@ func (c *Compiler) evalExpr(e Expr) Value {
 				panic("io error")
 			}
 			return intVal(len(cv.S))
+		case "array":
+			if len(e.Args) != 1 {
+				c.errorAt(e.Line, e.Col, "array takes 1 arg, got %d", len(e.Args))
+			}
+			nv := c.evalExpr(e.Args[0])
+			if nv.Tag != TagInt {
+				panic("invalid operand types")
+			}
+			if nv.I < 0 {
+				panic("index out of range")
+			}
+			elems := make([]Value, nv.I)
+			return arrayVal(elems)
+		case "push":
+			if len(e.Args) != 2 {
+				c.errorAt(e.Line, e.Col, "push takes 2 args, got %d", len(e.Args))
+			}
+			av := c.evalExpr(e.Args[0])
+			val := c.evalExpr(e.Args[1])
+			if av.Tag != TagArray {
+				panic("invalid operand types")
+			}
+			*av.Arr = append(*av.Arr, val)
+			return intVal(len(*av.Arr))
+		case "pop":
+			if len(e.Args) != 1 {
+				c.errorAt(e.Line, e.Col, "pop takes 1 arg, got %d", len(e.Args))
+			}
+			av := c.evalExpr(e.Args[0])
+			if av.Tag != TagArray {
+				panic("invalid operand types")
+			}
+			elems := *av.Arr
+			if len(elems) == 0 {
+				panic("index out of range")
+			}
+			last := elems[len(elems)-1]
+			*av.Arr = elems[:len(elems)-1]
+			return last
 		}
 		if fn, ok := c.funcs[e.Name]; ok {
 			if len(e.Args) != len(fn.Params) {
@@ -650,122 +713,152 @@ func (c *Compiler) evalExpr(e Expr) Value {
 		}
 		l := c.evalExpr(e.L)
 		r := c.evalExpr(e.R)
-		if l.Tag == TagStr || r.Tag == TagStr {
-			if l.Tag == TagStr && r.Tag == TagStr {
-				switch e.Op {
-				case TOK_PLUS:
-					return strVal(l.S + r.S)
-				case TOK_EQ:
-					return boolVal(l.S == r.S)
-				case TOK_NE:
-					return boolVal(l.S != r.S)
-				case TOK_LT:
-					return boolVal(l.S < r.S)
-				case TOK_LE:
-					return boolVal(l.S <= r.S)
-				case TOK_GT:
-					return boolVal(l.S > r.S)
-				case TOK_GE:
-					return boolVal(l.S >= r.S)
-				}
-			}
-			panic("invalid operand types")
-		}
-		if e.Op == TOK_MOD {
-			if l.Tag != TagInt || r.Tag != TagInt {
-				panic("invalid operand types")
-			}
-			if r.I == 0 {
-				panic("division by zero")
-			}
-			return intVal(l.I % r.I)
-		}
-		if e.Op == TOK_BITAND || e.Op == TOK_BITOR || e.Op == TOK_BITXOR {
-			if l.Tag != TagInt || r.Tag != TagInt {
-				panic("invalid operand types")
-			}
-			switch e.Op {
-			case TOK_BITAND:
-				return intVal(l.I & r.I)
-			case TOK_BITOR:
-				return intVal(l.I | r.I)
-			case TOK_BITXOR:
-				return intVal(l.I ^ r.I)
-			}
-		}
-		if e.Op == TOK_SHL || e.Op == TOK_SHR {
-			if l.Tag != TagInt || r.Tag != TagInt {
-				panic("invalid operand types")
-			}
-			if r.I < 0 {
-				panic("negative shift amount")
-			}
-			if e.Op == TOK_SHL {
-				return intVal(l.I << uint(r.I))
-			}
-			return intVal(l.I >> uint(r.I))
-		}
-		if l.Tag == TagFloat || r.Tag == TagFloat {
-			lf := l.F
-			if l.Tag == TagInt {
-				lf = float64(l.I)
-			}
-			rf := r.F
-			if r.Tag == TagInt {
-				rf = float64(r.I)
-			}
-			switch e.Op {
-			case TOK_PLUS:
-				return floatVal(lf + rf)
-			case TOK_MINUS:
-				return floatVal(lf - rf)
-			case TOK_MUL:
-				return floatVal(lf * rf)
-			case TOK_DIV:
-				return floatVal(lf / rf)
-			case TOK_EQ:
-				return boolVal(lf == rf)
-			case TOK_NE:
-				return boolVal(lf != rf)
-			case TOK_LT:
-				return boolVal(lf < rf)
-			case TOK_LE:
-				return boolVal(lf <= rf)
-			case TOK_GT:
-				return boolVal(lf > rf)
-			case TOK_GE:
-				return boolVal(lf >= rf)
-			}
-		}
-		li := l.I
-		ri := r.I
-		switch e.Op {
-		case TOK_PLUS:
-			return intVal(li + ri)
-		case TOK_MINUS:
-			return intVal(li - ri)
-		case TOK_MUL:
-			return intVal(li * ri)
-		case TOK_DIV:
-			if ri == 0 {
-				panic("division by zero")
-			}
-			return intVal(li / ri)
-		case TOK_EQ:
-			return boolVal(li == ri)
-		case TOK_NE:
-			return boolVal(li != ri)
-		case TOK_LT:
-			return boolVal(li < ri)
-		case TOK_LE:
-			return boolVal(li <= ri)
-		case TOK_GT:
-			return boolVal(li > ri)
-		case TOK_GE:
-			return boolVal(li >= ri)
-		}
+		return evalBinOpValues(e.Op, l, r)
 	}
 	panic("unknown expr")
+}
+
+func evalBinOpValues(op TokenType, l, r Value) Value {
+	if l.Tag == TagArray || r.Tag == TagArray {
+		panic("invalid operand types")
+	}
+	if l.Tag == TagStr || r.Tag == TagStr {
+		if l.Tag == TagStr && r.Tag == TagStr {
+			switch op {
+			case TOK_PLUS:
+				return strVal(l.S + r.S)
+			case TOK_EQ:
+				return boolVal(l.S == r.S)
+			case TOK_NE:
+				return boolVal(l.S != r.S)
+			case TOK_LT:
+				return boolVal(l.S < r.S)
+			case TOK_LE:
+				return boolVal(l.S <= r.S)
+			case TOK_GT:
+				return boolVal(l.S > r.S)
+			case TOK_GE:
+				return boolVal(l.S >= r.S)
+			}
+		}
+		panic("invalid operand types")
+	}
+	if op == TOK_MOD {
+		if l.Tag != TagInt || r.Tag != TagInt {
+			panic("invalid operand types")
+		}
+		if r.I == 0 {
+			panic("division by zero")
+		}
+		return intVal(l.I % r.I)
+	}
+	if op == TOK_BITAND || op == TOK_BITOR || op == TOK_BITXOR {
+		if l.Tag != TagInt || r.Tag != TagInt {
+			panic("invalid operand types")
+		}
+		switch op {
+		case TOK_BITAND:
+			return intVal(l.I & r.I)
+		case TOK_BITOR:
+			return intVal(l.I | r.I)
+		case TOK_BITXOR:
+			return intVal(l.I ^ r.I)
+		}
+	}
+	if op == TOK_SHL || op == TOK_SHR {
+		if l.Tag != TagInt || r.Tag != TagInt {
+			panic("invalid operand types")
+		}
+		if r.I < 0 {
+			panic("negative shift amount")
+		}
+		if op == TOK_SHL {
+			return intVal(l.I << uint(r.I))
+		}
+		return intVal(l.I >> uint(r.I))
+	}
+	if l.Tag == TagFloat || r.Tag == TagFloat {
+		lf := l.F
+		if l.Tag == TagInt {
+			lf = float64(l.I)
+		}
+		rf := r.F
+		if r.Tag == TagInt {
+			rf = float64(r.I)
+		}
+		switch op {
+		case TOK_PLUS:
+			return floatVal(lf + rf)
+		case TOK_MINUS:
+			return floatVal(lf - rf)
+		case TOK_MUL:
+			return floatVal(lf * rf)
+		case TOK_DIV:
+			return floatVal(lf / rf)
+		case TOK_EQ:
+			return boolVal(lf == rf)
+		case TOK_NE:
+			return boolVal(lf != rf)
+		case TOK_LT:
+			return boolVal(lf < rf)
+		case TOK_LE:
+			return boolVal(lf <= rf)
+		case TOK_GT:
+			return boolVal(lf > rf)
+		case TOK_GE:
+			return boolVal(lf >= rf)
+		}
+	}
+	li := l.I
+	ri := r.I
+	switch op {
+	case TOK_PLUS:
+		return intVal(li + ri)
+	case TOK_MINUS:
+		return intVal(li - ri)
+	case TOK_MUL:
+		return intVal(li * ri)
+	case TOK_DIV:
+		if ri == 0 {
+			panic("division by zero")
+		}
+		return intVal(li / ri)
+	case TOK_EQ:
+		return boolVal(li == ri)
+	case TOK_NE:
+		return boolVal(li != ri)
+	case TOK_LT:
+		return boolVal(li < ri)
+	case TOK_LE:
+		return boolVal(li <= ri)
+	case TOK_GT:
+		return boolVal(li > ri)
+	case TOK_GE:
+		return boolVal(li >= ri)
+	}
+	panic("unknown binop")
+}
+
+func formatValueMame(v Value) string {
+	switch v.Tag {
+	case TagStr:
+		return v.S
+	case TagFloat:
+		return formatFloatMame(v.F)
+	case TagArray:
+		var sb strings.Builder
+		sb.WriteByte('[')
+		for i, el := range *v.Arr {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(formatValueMame(el))
+		}
+		sb.WriteByte(']')
+		return sb.String()
+	default:
+		return strconv.Itoa(v.I)
+	}
 }
 
 func boolVal(b bool) Value {
@@ -781,6 +874,8 @@ func isTruthy(v Value) bool {
 		return v.F != 0.0
 	case TagStr:
 		return len(v.S) != 0
+	case TagArray:
+		return len(*v.Arr) != 0
 	default:
 		return v.I != 0
 	}
@@ -889,6 +984,7 @@ func (c *Compiler) Compile(w io.Writer) (err error) {
 	c.usesReadFile = false
 	c.usesWriteFile = false
 	c.usesIOErr = false
+	c.usesArray = false
 	c.usesRand = false
 	c.usesPrintFloat = false
 

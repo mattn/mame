@@ -21,6 +21,8 @@ const (
 	TOK_RPAREN
 	TOK_LBRACE
 	TOK_RBRACE
+	TOK_LBRACKET
+	TOK_RBRACKET
 	TOK_IDENT
 	TOK_ASSIGN
 	TOK_EQ
@@ -236,6 +238,16 @@ func (c *Compiler) LexErr() (err error) {
 		}
 		if ch == '}' {
 			c.addToken(start, Token{Type: TOK_RBRACE})
+			c.pos++
+			continue
+		}
+		if ch == '[' {
+			c.addToken(start, Token{Type: TOK_LBRACKET})
+			c.pos++
+			continue
+		}
+		if ch == ']' {
+			c.addToken(start, Token{Type: TOK_RBRACKET})
 			c.pos++
 			continue
 		}

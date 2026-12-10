@@ -23,20 +23,35 @@ type CallExpr struct {
 	Line int
 	Col  int
 }
+type ArrayLit struct {
+	Elems []Expr
+}
+type IndexExpr struct {
+	Target Expr
+	Index  Expr
+}
 
-func (*NumLit) exprNode()   {}
-func (*FloatLit) exprNode() {}
-func (*StrLit) exprNode()   {}
-func (*ArgRef) exprNode()   {}
-func (*NargExpr) exprNode() {}
-func (*VarRef) exprNode()   {}
-func (*BinOp) exprNode()    {}
-func (*UnaryOp) exprNode()  {}
-func (*CallExpr) exprNode() {}
+func (*NumLit) exprNode()    {}
+func (*FloatLit) exprNode()  {}
+func (*StrLit) exprNode()    {}
+func (*ArgRef) exprNode()    {}
+func (*NargExpr) exprNode()  {}
+func (*VarRef) exprNode()    {}
+func (*BinOp) exprNode()     {}
+func (*UnaryOp) exprNode()   {}
+func (*CallExpr) exprNode()  {}
+func (*ArrayLit) exprNode()  {}
+func (*IndexExpr) exprNode() {}
 
 type AssignStmt struct {
 	Name  string
 	Value Expr
+}
+type IndexAssignStmt struct {
+	Target Expr
+	Index  Expr
+	Op     TokenType // 0 for '=', or underlying BinOp token for compound assignment
+	Value  Expr
 }
 type ExprStmt struct{ X Expr }
 type IfStmt struct {
@@ -75,8 +90,9 @@ type FuncDecl struct {
 	Col    int
 }
 
-func (*AssignStmt) stmtNode()   {}
-func (*ExprStmt) stmtNode()     {}
+func (*AssignStmt) stmtNode()      {}
+func (*IndexAssignStmt) stmtNode() {}
+func (*ExprStmt) stmtNode()        {}
 func (*IfStmt) stmtNode()       {}
 func (*WhileStmt) stmtNode()    {}
 func (*ForStmt) stmtNode()      {}
@@ -94,7 +110,8 @@ func isBuiltinName(name string) bool {
 	case "arg", "narg", "int", "float", "str", "len", "print", "println", "panic", "rand",
 		"abs", "min", "max", "sqrt", "floor", "ceil",
 		"substr", "index", "byte", "chr",
-		"readline", "read_file", "write_file":
+		"readline", "read_file", "write_file",
+		"push", "pop", "array":
 		return true
 	}
 	return false
@@ -244,23 +261,36 @@ func compoundAssignOp(t TokenType) (TokenType, bool) {
 }
 
 func (c *Compiler) parseSimpleStmt() Stmt {
-	if c.peek().Type == TOK_IDENT && c.tokenPos+1 < len(c.tokens) {
-		nextType := c.tokens[c.tokenPos+1].Type
-		if nextType == TOK_ASSIGN {
-			name := c.consume(TOK_IDENT).Name
-			c.consume(TOK_ASSIGN)
-			return &AssignStmt{Name: name, Value: c.parseExpr()}
-		}
-		if op, ok := compoundAssignOp(nextType); ok {
-			name := c.consume(TOK_IDENT).Name
-			c.consume(nextType)
-			return &AssignStmt{
-				Name:  name,
-				Value: &BinOp{Op: op, L: &VarRef{Name: name}, R: c.parseExpr()},
-			}
+	lhs := c.parseExpr()
+	nextType := c.peek().Type
+	if nextType == TOK_ASSIGN {
+		tok := c.consume(TOK_ASSIGN)
+		val := c.parseExpr()
+		switch t := lhs.(type) {
+		case *VarRef:
+			return &AssignStmt{Name: t.Name, Value: val}
+		case *IndexExpr:
+			return &IndexAssignStmt{Target: t.Target, Index: t.Index, Value: val}
+		default:
+			c.errorAt(tok.Line, tok.Col, "invalid assignment target")
 		}
 	}
-	return &ExprStmt{X: c.parseExpr()}
+	if op, ok := compoundAssignOp(nextType); ok {
+		tok := c.consume(nextType)
+		val := c.parseExpr()
+		switch t := lhs.(type) {
+		case *VarRef:
+			return &AssignStmt{
+				Name:  t.Name,
+				Value: &BinOp{Op: op, L: &VarRef{Name: t.Name}, R: val},
+			}
+		case *IndexExpr:
+			return &IndexAssignStmt{Target: t.Target, Index: t.Index, Op: op, Value: val}
+		default:
+			c.errorAt(tok.Line, tok.Col, "invalid assignment target")
+		}
+	}
+	return &ExprStmt{X: lhs}
 }
 
 func (c *Compiler) parseStmt() Stmt {
@@ -498,10 +528,37 @@ func (c *Compiler) parseUnary() Expr {
 		}
 		return &UnaryOp{Op: TOK_MINUS, X: x}
 	}
-	return c.parseFactor()
+	return c.parsePostfix()
+}
+
+func (c *Compiler) parsePostfix() Expr {
+	e := c.parseFactor()
+	for c.peek().Type == TOK_LBRACKET {
+		c.consume(TOK_LBRACKET)
+		idx := c.parseExpr()
+		c.consume(TOK_RBRACKET)
+		e = &IndexExpr{Target: e, Index: idx}
+	}
+	return e
 }
 
 func (c *Compiler) parseFactor() Expr {
+	if c.peek().Type == TOK_LBRACKET {
+		c.consume(TOK_LBRACKET)
+		var elems []Expr
+		if c.peek().Type != TOK_RBRACKET {
+			elems = append(elems, c.parseExpr())
+			for c.peek().Type == TOK_COMMA {
+				c.consume(TOK_COMMA)
+				if c.peek().Type == TOK_RBRACKET {
+					break
+				}
+				elems = append(elems, c.parseExpr())
+			}
+		}
+		c.consume(TOK_RBRACKET)
+		return &ArrayLit{Elems: elems}
+	}
 	if c.peek().Type == TOK_NUM {
 		return &NumLit{Value: c.consume(TOK_NUM).Value}
 	}

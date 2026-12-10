@@ -85,6 +85,53 @@ func (c *Compiler) emitStmt(w io.Writer, s Stmt) {
 			write(w, fmt.Sprintf("  movq %%rbx, var_%s(%%rip)", s.Name), "Store tag")
 			write(w, fmt.Sprintf("  movq %%rax, var_%s+8(%%rip)", s.Name), "Store payload")
 		}
+	case *IndexAssignStmt:
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.usesIdxOob = true
+		c.emitExpr(w, s.Target)
+		c.emitExpr(w, s.Index)
+		if s.Op != 0 {
+			// Read old element onto stack without popping target/index.
+			write(w, "  movq 0(%rsp), %rax", "idx payload")
+			write(w, "  movq 8(%rsp), %r9", "idx tag")
+			write(w, "  movq 16(%rsp), %rbx", "arr payload")
+			write(w, "  movq 24(%rsp), %r10", "arr tag")
+			write(w, "  cmpq $3, %r10", "target == ARRAY?")
+			write(w, "  jne __op_type_err")
+			write(w, "  testq %r9, %r9", "idx == INT?")
+			write(w, "  jnz __op_type_err")
+			write(w, "  testq %rax, %rax", "idx < 0?")
+			write(w, "  js __idx_oob")
+			write(w, "  cmpq 8(%rbx), %rax", "idx >= len?")
+			write(w, "  jae __idx_oob")
+			write(w, "  movq 24(%rbx), %rcx", "data ptr")
+			write(w, "  shlq $4, %rax", "idx * 16")
+			write(w, "  pushq (%rcx,%rax)", "old elem tag")
+			write(w, "  pushq 8(%rcx,%rax)", "old elem payload")
+			c.emitExpr(w, s.Value)
+			c.emitBinOpFromStack(w, s.Op)
+		} else {
+			c.emitExpr(w, s.Value)
+		}
+		write(w, "  popq %rdx", "val payload")
+		write(w, "  popq %r8", "val tag")
+		write(w, "  popq %rax", "idx payload")
+		write(w, "  popq %r9", "idx tag")
+		write(w, "  popq %rbx", "arr payload")
+		write(w, "  popq %r10", "arr tag")
+		write(w, "  cmpq $3, %r10", "target == ARRAY?")
+		write(w, "  jne __op_type_err")
+		write(w, "  testq %r9, %r9", "idx == INT?")
+		write(w, "  jnz __op_type_err")
+		write(w, "  testq %rax, %rax", "idx < 0?")
+		write(w, "  js __idx_oob")
+		write(w, "  cmpq 8(%rbx), %rax", "idx >= len?")
+		write(w, "  jae __idx_oob")
+		write(w, "  movq 24(%rbx), %rcx", "data ptr")
+		write(w, "  shlq $4, %rax", "idx * 16")
+		write(w, "  movq %r8, (%rcx,%rax)", "store elem tag")
+		write(w, "  movq %rdx, 8(%rcx,%rax)", "store elem payload")
 	case *ExprStmt:
 		c.emitExpr(w, s.X)
 		write(w, "  addq $16, %rsp", "Discard stmt result")
@@ -191,10 +238,12 @@ func (c *Compiler) emitPopTruthy(w io.Writer) {
 	write(w, fmt.Sprintf("  jz .Ltr_check_%d", id))
 	write(w, "  cmpq $1, %r10", "STR?")
 	write(w, fmt.Sprintf("  je .Ltr_str_%d", id))
+	write(w, "  cmpq $3, %r10", "ARRAY?")
+	write(w, fmt.Sprintf("  je .Ltr_str_%d", id))
 	write(w, "  shlq $1, %rax", "FLOAT: drop sign bit (+0.0/-0.0 -> 0)")
 	write(w, fmt.Sprintf("  jmp .Ltr_check_%d", id))
 	write(w, fmt.Sprintf(".Ltr_str_%d:", id))
-	write(w, "  movq 8(%rax), %rax", "STR: len")
+	write(w, "  movq 8(%rax), %rax", "STR/ARRAY: len")
 	write(w, fmt.Sprintf(".Ltr_check_%d:", id))
 	write(w, "  testq %rax, %rax")
 	write(w, "  setne %al")
@@ -334,6 +383,45 @@ func (c *Compiler) emitExpr(w io.Writer, e Expr) {
 		c.emitBinOp(w, e)
 	case *UnaryOp:
 		c.emitUnaryOp(w, e)
+	case *ArrayLit:
+		c.usesArray = true
+		c.usesPanic = true
+		c.usesIdxOob = true
+		write(w, fmt.Sprintf("  movq $%d, %%rdi", len(e.Elems)), "initial len")
+		write(w, "  call __arr_new")
+		write(w, "  pushq $3", "Tag = ARRAY")
+		write(w, "  pushq %rax", "Push array obj")
+		for i, el := range e.Elems {
+			c.emitExpr(w, el)
+			write(w, "  popq %rax", "elem payload")
+			write(w, "  popq %rbx", "elem tag")
+			write(w, "  movq 0(%rsp), %rcx", "array obj")
+			write(w, "  movq 24(%rcx), %rdx", "data ptr")
+			write(w, fmt.Sprintf("  movq %%rbx, %d(%%rdx)", i*16))
+			write(w, fmt.Sprintf("  movq %%rax, %d(%%rdx)", i*16+8))
+		}
+	case *IndexExpr:
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.usesIdxOob = true
+		c.emitExpr(w, e.Target)
+		c.emitExpr(w, e.Index)
+		write(w, "  popq %rax", "idx payload")
+		write(w, "  popq %r9", "idx tag")
+		write(w, "  popq %rbx", "arr payload")
+		write(w, "  popq %r10", "arr tag")
+		write(w, "  cmpq $3, %r10", "target == ARRAY?")
+		write(w, "  jne __op_type_err")
+		write(w, "  testq %r9, %r9", "idx == INT?")
+		write(w, "  jnz __op_type_err")
+		write(w, "  testq %rax, %rax", "idx < 0?")
+		write(w, "  js __idx_oob")
+		write(w, "  cmpq 8(%rbx), %rax", "idx >= len?")
+		write(w, "  jae __idx_oob")
+		write(w, "  movq 24(%rbx), %rcx", "data ptr")
+		write(w, "  shlq $4, %rax", "idx * 16")
+		write(w, "  pushq (%rcx,%rax)", "elem tag")
+		write(w, "  pushq 8(%rcx,%rax)", "elem payload")
 	default:
 		panic("unknown expr")
 	}
@@ -375,17 +463,17 @@ func (c *Compiler) emitUnaryOp(w io.Writer, e *UnaryOp) {
 	c.usesPanic = true
 	c.usesOpTypeErr = true
 
-	write(w, "  cmpq $1, %r10", "STR?")
-	write(w, "  je __op_type_err")
 	write(w, "  testq %r10, %r10", "INT?")
-	write(w, fmt.Sprintf("  jnz .Lneg_flt_%d", id))
-	write(w, "  negq %rax", "Negate integer")
-	write(w, "  pushq $0", "Tag = INT")
-	write(w, "  pushq %rax")
-	write(w, fmt.Sprintf("  jmp .Lneg_done_%d", id))
-	write(w, fmt.Sprintf(".Lneg_flt_%d:", id))
+	write(w, fmt.Sprintf("  jz .Lneg_int_%d", id))
+	write(w, "  cmpq $2, %r10", "FLOAT?")
+	write(w, "  jne __op_type_err")
 	write(w, "  btcq $63, %rax", "Toggle sign bit (float)")
 	write(w, "  pushq $2", "Tag = FLOAT")
+	write(w, "  pushq %rax")
+	write(w, fmt.Sprintf("  jmp .Lneg_done_%d", id))
+	write(w, fmt.Sprintf(".Lneg_int_%d:", id))
+	write(w, "  negq %rax", "Negate integer")
+	write(w, "  pushq $0", "Tag = INT")
 	write(w, "  pushq %rax")
 	write(w, fmt.Sprintf(".Lneg_done_%d:", id))
 }
@@ -437,6 +525,10 @@ func (c *Compiler) emitBinOp(w io.Writer, e *BinOp) {
 	}
 	c.emitExpr(w, e.L)
 	c.emitExpr(w, e.R)
+	c.emitBinOpFromStack(w, e.Op)
+}
+
+func (c *Compiler) emitBinOpFromStack(w io.Writer, op TokenType) {
 	write(w, "  popq %rax", "R payload")
 	write(w, "  popq %r9", "R tag")
 	write(w, "  popq %rbx", "L payload")
@@ -448,7 +540,7 @@ func (c *Compiler) emitBinOp(w io.Writer, e *BinOp) {
 	c.usesOpTypeErr = true
 
 	isComparison := false
-	switch e.Op {
+	switch op {
 	case TOK_EQ, TOK_NE, TOK_LT, TOK_LE, TOK_GT, TOK_GE:
 		isComparison = true
 	}
@@ -457,20 +549,20 @@ func (c *Compiler) emitBinOp(w io.Writer, e *BinOp) {
 	write(w, fmt.Sprintf("  jnz .Lbin_promote_%d", id))
 	write(w, "  testq %r10, %r10", "L == INT?")
 	write(w, fmt.Sprintf("  jnz .Lbin_promote_%d", id))
-	c.emitBinOpInt(w, e.Op)
+	c.emitBinOpInt(w, op)
 	write(w, "  pushq $0", "Tag = INT")
 	write(w, "  pushq %rax")
 	write(w, fmt.Sprintf("  jmp .Lbin_done_%d", id))
 
 	write(w, fmt.Sprintf(".Lbin_promote_%d:", id))
-	if e.Op == TOK_MOD {
+	if op == TOK_MOD {
 		write(w, "  jmp __op_type_err", "% requires both INT")
-	} else if e.Op == TOK_SHL || e.Op == TOK_SHR {
+	} else if op == TOK_SHL || op == TOK_SHR {
 		write(w, "  jmp __op_type_err", "shift requires both INT")
-	} else if e.Op == TOK_BITAND || e.Op == TOK_BITOR || e.Op == TOK_BITXOR {
+	} else if op == TOK_BITAND || op == TOK_BITOR || op == TOK_BITXOR {
 		write(w, "  jmp __op_type_err", "bitwise op requires both INT")
 	} else {
-		if e.Op == TOK_PLUS || isComparison {
+		if op == TOK_PLUS || isComparison {
 			write(w, "  cmpq $1, %r9")
 			write(w, fmt.Sprintf("  jne .Lbin_not_str_%d", id))
 			write(w, "  cmpq $1, %r10")
@@ -478,7 +570,7 @@ func (c *Compiler) emitBinOp(w io.Writer, e *BinOp) {
 			// Both STR: rbx = L, rax = R
 			write(w, "  movq %rbx, %rdi")
 			write(w, "  movq %rax, %rsi")
-			if e.Op == TOK_PLUS {
+			if op == TOK_PLUS {
 				c.usesStrConcat = true
 				write(w, "  call __str_concat", "L + R")
 				write(w, "  pushq $1", "Tag = STR")
@@ -488,7 +580,7 @@ func (c *Compiler) emitBinOp(w io.Writer, e *BinOp) {
 				write(w, "  call __str_cmp", "cmp(L, R)")
 				write(w, "  cmpq $0, %rax")
 				var setcc string
-				switch e.Op {
+				switch op {
 				case TOK_EQ:
 					setcc = "sete"
 				case TOK_NE:
@@ -512,8 +604,12 @@ func (c *Compiler) emitBinOp(w io.Writer, e *BinOp) {
 		}
 		write(w, "  cmpq $1, %r9")
 		write(w, "  je __op_type_err")
+		write(w, "  cmpq $2, %r9")
+		write(w, "  ja __op_type_err")
 		write(w, "  cmpq $1, %r10")
 		write(w, "  je __op_type_err")
+		write(w, "  cmpq $2, %r10")
+		write(w, "  ja __op_type_err")
 		write(w, "  testq %r9, %r9")
 		write(w, fmt.Sprintf("  jnz .Lbin_R_flt_%d", id))
 		write(w, "  cvtsi2sd %rax, %xmm1", "promote R")
@@ -529,11 +625,11 @@ func (c *Compiler) emitBinOp(w io.Writer, e *BinOp) {
 		write(w, "  movq %rbx, %xmm0")
 		write(w, fmt.Sprintf(".Lbin_L_done_%d:", id))
 		if isComparison {
-			c.emitFloatCmp(w, e.Op)
+			c.emitFloatCmp(w, op)
 			write(w, "  pushq $0", "Tag = INT")
 			write(w, "  pushq %rax")
 		} else {
-			c.emitFloatArith(w, e.Op)
+			c.emitFloatArith(w, op)
 			write(w, "  movq %xmm0, %rax")
 			write(w, "  pushq $2", "Tag = FLOAT")
 			write(w, "  pushq %rax")
@@ -658,6 +754,8 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		if len(e.Args) != 1 {
 			panic(fmt.Sprintf("int takes 1 arg, got %d", len(e.Args)))
 		}
+		c.usesPanic = true
+		c.usesOpTypeErr = true
 		c.emitExpr(w, e.Args[0])
 		write(w, "  popq %rax", "Pop payload")
 		write(w, "  popq %rbx", "Pop tag")
@@ -667,6 +765,8 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, fmt.Sprintf("  jz .Lto_int_done_%d", id))
 		write(w, "  cmpq $2, %rbx", "FLOAT?")
 		write(w, fmt.Sprintf("  je .Lto_int_float_%d", id))
+		write(w, "  cmpq $1, %rbx", "STR?")
+		write(w, "  jne __op_type_err")
 		write(w, "  movq 8(%rax), %rsi", "STR: len")
 		write(w, "  leaq 16(%rax), %rdi", "STR: ptr")
 		write(w, "  call __str_to_int")
@@ -683,6 +783,7 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 			panic(fmt.Sprintf("float takes 1 arg, got %d", len(e.Args)))
 		}
 		c.usesPanic = true
+		c.usesOpTypeErr = true
 		c.emitExpr(w, e.Args[0])
 		write(w, "  popq %rax", "Pop payload")
 		write(w, "  popq %rbx", "Pop tag")
@@ -692,6 +793,8 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, fmt.Sprintf("  je .Lto_flt_done_%d", id))
 		write(w, "  testq %rbx, %rbx", "INT?")
 		write(w, fmt.Sprintf("  je .Lto_flt_int_%d", id))
+		write(w, "  cmpq $1, %rbx", "STR?")
+		write(w, "  jne __op_type_err")
 		write(w, "  movq 8(%rax), %rsi", "STR: len")
 		write(w, "  leaq 16(%rax), %rdi", "STR: ptr")
 		write(w, "  call __str_to_float")
@@ -708,6 +811,8 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		if len(e.Args) != 1 {
 			panic(fmt.Sprintf("str takes 1 arg, got %d", len(e.Args)))
 		}
+		c.usesPanic = true
+		c.usesOpTypeErr = true
 		c.emitExpr(w, e.Args[0])
 		write(w, "  popq %rax", "Pop payload")
 		write(w, "  popq %rbx", "Pop tag")
@@ -717,6 +822,8 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, fmt.Sprintf("  je .Lto_str_done_%d", id))
 		write(w, "  cmpq $2, %rbx", "FLOAT?")
 		write(w, fmt.Sprintf("  je .Lto_str_float_%d", id))
+		write(w, "  testq %rbx, %rbx", "INT?")
+		write(w, "  jnz __op_type_err")
 		write(w, "  movq %rax, %rdi", "INT: value -> arg1")
 		write(w, "  call __int_to_str")
 		write(w, fmt.Sprintf("  jmp .Lto_str_done_%d", id))
@@ -729,15 +836,20 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		return
 	case "len":
 		if len(e.Args) != 1 {
-			panic(fmt.Sprintf("len takes 1 arg, got %d", len(e.Args)))
+			c.errorAt(e.Line, e.Col, "len takes 1 arg, got %d", len(e.Args))
 		}
 		c.usesPanic = true
 		c.usesOpTypeErr = true
 		c.emitExpr(w, e.Args[0])
+		id := c.labelCnt
+		c.labelCnt++
 		write(w, "  popq %rax", "Pop heap obj ptr")
 		write(w, "  popq %r10", "Pop tag")
 		write(w, "  cmpq $1, %r10", "Tag == STR?")
+		write(w, fmt.Sprintf("  je .Llen_ok_%d", id))
+		write(w, "  cmpq $3, %r10", "Tag == ARRAY?")
 		write(w, "  jne __op_type_err")
+		write(w, fmt.Sprintf(".Llen_ok_%d:", id))
 		write(w, "  movq 8(%rax), %rax", "len from header")
 		write(w, "  pushq $0", "Tag = INT")
 		write(w, "  pushq %rax", "Push len")
@@ -762,20 +874,20 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, "  popq %r10", "X tag")
 		id := c.labelCnt
 		c.labelCnt++
-		write(w, "  cmpq $1, %r10", "STR?")
-		write(w, "  je __op_type_err")
 		write(w, "  testq %r10, %r10", "INT?")
-		write(w, fmt.Sprintf("  jnz .Labs_flt_%d", id))
+		write(w, fmt.Sprintf("  jz .Labs_int_%d", id))
+		write(w, "  cmpq $2, %r10", "FLOAT?")
+		write(w, "  jne __op_type_err")
+		write(w, "  btrq $63, %rax", "Clear sign bit (float abs)")
+		write(w, "  pushq $2", "Tag = FLOAT")
+		write(w, "  pushq %rax")
+		write(w, fmt.Sprintf("  jmp .Labs_done_%d", id))
+		write(w, fmt.Sprintf(".Labs_int_%d:", id))
 		write(w, "  testq %rax, %rax")
 		write(w, fmt.Sprintf("  jns .Labs_int_done_%d", id))
 		write(w, "  negq %rax")
 		write(w, fmt.Sprintf(".Labs_int_done_%d:", id))
 		write(w, "  pushq $0", "Tag = INT")
-		write(w, "  pushq %rax")
-		write(w, fmt.Sprintf("  jmp .Labs_done_%d", id))
-		write(w, fmt.Sprintf(".Labs_flt_%d:", id))
-		write(w, "  btrq $63, %rax", "Clear sign bit (float abs)")
-		write(w, "  pushq $2", "Tag = FLOAT")
 		write(w, "  pushq %rax")
 		write(w, fmt.Sprintf(".Labs_done_%d:", id))
 		return
@@ -810,8 +922,12 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, fmt.Sprintf(".Lmm_flt_%d:", id))
 		write(w, "  cmpq $1, %r9")
 		write(w, "  je __op_type_err")
+		write(w, "  cmpq $2, %r9")
+		write(w, "  ja __op_type_err")
 		write(w, "  cmpq $1, %r10")
 		write(w, "  je __op_type_err")
+		write(w, "  cmpq $2, %r10")
+		write(w, "  ja __op_type_err")
 		write(w, "  testq %r9, %r9")
 		write(w, fmt.Sprintf("  jnz .Lmm_b_flt_%d", id))
 		write(w, "  cvtsi2sd %rax, %xmm1")
@@ -848,14 +964,14 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, "  popq %r10", "X tag")
 		id := c.labelCnt
 		c.labelCnt++
-		write(w, "  cmpq $1, %r10", "STR?")
-		write(w, "  je __op_type_err")
 		write(w, "  testq %r10, %r10", "INT?")
-		write(w, fmt.Sprintf("  jnz .Lsqrt_flt_%d", id))
-		write(w, "  cvtsi2sd %rax, %xmm0")
-		write(w, fmt.Sprintf("  jmp .Lsqrt_chk_%d", id))
-		write(w, fmt.Sprintf(".Lsqrt_flt_%d:", id))
+		write(w, fmt.Sprintf("  jz .Lsqrt_int_%d", id))
+		write(w, "  cmpq $2, %r10", "FLOAT?")
+		write(w, "  jne __op_type_err")
 		write(w, "  movq %rax, %xmm0")
+		write(w, fmt.Sprintf("  jmp .Lsqrt_chk_%d", id))
+		write(w, fmt.Sprintf(".Lsqrt_int_%d:", id))
+		write(w, "  cvtsi2sd %rax, %xmm0")
 		write(w, fmt.Sprintf(".Lsqrt_chk_%d:", id))
 		write(w, "  pxor %xmm1, %xmm1", "0.0")
 		write(w, "  ucomisd %xmm1, %xmm0", "x < 0.0?")
@@ -876,10 +992,10 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, "  popq %r10", "X tag")
 		id := c.labelCnt
 		c.labelCnt++
-		write(w, "  cmpq $1, %r10", "STR?")
-		write(w, "  je __op_type_err")
 		write(w, "  testq %r10, %r10", "INT?")
 		write(w, fmt.Sprintf("  jz .Lfc_done_%d", id))
+		write(w, "  cmpq $2, %r10", "FLOAT?")
+		write(w, "  jne __op_type_err")
 		write(w, "  movq %rax, %xmm0")
 		write(w, "  cvttsd2si %xmm0, %rax", "truncate toward 0")
 		write(w, "  cvtsi2sd %rax, %xmm1")
@@ -1036,6 +1152,59 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, "  pushq $0", "Tag = INT")
 		write(w, "  pushq %rax")
 		return
+	case "array":
+		if len(e.Args) != 1 {
+			c.errorAt(e.Line, e.Col, "array takes 1 arg, got %d", len(e.Args))
+		}
+		c.usesArray = true
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.usesIdxOob = true
+		c.emitExpr(w, e.Args[0])
+		write(w, "  popq %rdi", "len payload")
+		write(w, "  popq %r10", "len tag")
+		write(w, "  testq %r10, %r10", "INT?")
+		write(w, "  jnz __op_type_err")
+		write(w, "  call __arr_new")
+		write(w, "  pushq $3", "Tag = ARRAY")
+		write(w, "  pushq %rax")
+		return
+	case "push":
+		if len(e.Args) != 2 {
+			c.errorAt(e.Line, e.Col, "push takes 2 args, got %d", len(e.Args))
+		}
+		c.usesArray = true
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.emitExpr(w, e.Args[0])
+		c.emitExpr(w, e.Args[1])
+		write(w, "  popq %rdx", "val payload")
+		write(w, "  popq %rsi", "val tag")
+		write(w, "  popq %rdi", "arr payload")
+		write(w, "  popq %r10", "arr tag")
+		write(w, "  cmpq $3, %r10", "ARRAY?")
+		write(w, "  jne __op_type_err")
+		write(w, "  call __arr_push")
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq %rax")
+		return
+	case "pop":
+		if len(e.Args) != 1 {
+			c.errorAt(e.Line, e.Col, "pop takes 1 arg, got %d", len(e.Args))
+		}
+		c.usesArray = true
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.usesIdxOob = true
+		c.emitExpr(w, e.Args[0])
+		write(w, "  popq %rdi", "arr payload")
+		write(w, "  popq %r10", "arr tag")
+		write(w, "  cmpq $3, %r10", "ARRAY?")
+		write(w, "  jne __op_type_err")
+		write(w, "  call __arr_pop")
+		write(w, "  pushq %rdx", "elem tag")
+		write(w, "  pushq %rax", "elem payload")
+		return
 	case "panic":
 		if len(e.Args) != 1 {
 			panic(fmt.Sprintf("panic takes 1 arg, got %d", len(e.Args)))
@@ -1124,38 +1293,9 @@ func (c *Compiler) emitDynamicPrint(w io.Writer, arg Expr, isPrintln bool) {
 	c.usesPrintStr = true
 	c.usesPrintFloat = true
 	c.emitExpr(w, arg)
-	write(w, "  popq %rax", "Pop payload (value, heap ptr, or double bits)")
-	write(w, "  popq %rbx", "Pop tag")
-	id := c.labelCnt
-	c.labelCnt++
-	write(w, "  testq %rbx, %rbx", "Tag == INT?")
-	write(w, fmt.Sprintf("  jz .Lprint_int_%d", id), "INT path")
-	write(w, "  cmpq $2, %rbx", "Tag == FLOAT?")
-	write(w, fmt.Sprintf("  je .Lprint_float_%d", id), "FLOAT path")
-	// STR path: rax = heap obj ptr
-	if runtime.GOOS == "windows" {
-		write(w, "  movq 8(%rax), %rdx", "len -> arg2")
-		write(w, "  leaq 16(%rax), %rcx", "bytes -> arg1")
-	} else {
-		write(w, "  movq 8(%rax), %rsi", "len -> arg2")
-		write(w, "  leaq 16(%rax), %rdi", "bytes -> arg1")
-	}
-	write(w, "  call __print_str", "Print string")
-	write(w, "  xorq %rax, %rax", "STR path: result = 0")
-	write(w, fmt.Sprintf("  jmp .Lprint_done_%d", id), "Done")
-	write(w, fmt.Sprintf(".Lprint_int_%d:", id))
-	if runtime.GOOS == "windows" {
-		write(w, "  movq %rax, %rcx", "value -> arg1")
-	} else {
-		write(w, "  movq %rax, %rdi", "value -> arg1")
-	}
-	write(w, "  call __print_int", "Print int (returns value in RAX)")
-	write(w, fmt.Sprintf("  jmp .Lprint_done_%d", id), "Done")
-	write(w, fmt.Sprintf(".Lprint_float_%d:", id))
-	write(w, "  movq %rax, %xmm0", "double bits -> xmm0")
-	write(w, "  call __print_float", "Print float")
-	write(w, "  xorq %rax, %rax", "FLOAT path: result = 0")
-	write(w, fmt.Sprintf(".Lprint_done_%d:", id))
+	write(w, "  popq %rsi", "Pop payload")
+	write(w, "  popq %rdi", "Pop tag")
+	write(w, "  call __print_val", "Print tagged value")
 	write(w, "  pushq $0", "Tag = INT")
 	write(w, "  pushq %rax", "Push result")
 	if isPrintln {
@@ -1229,7 +1369,9 @@ func (c *Compiler) compileLinux(w io.Writer) error {
 	c.emitPrintln(w)
 	c.emitPrintFloat(w)
 	c.emitPrintlnStr(w)
+	c.emitPrintVal(w)
 	c.emitStrHelpers(w)
+	c.emitArrayHelpers(w)
 	c.emitIOHelpers(w)
 	c.emitRand(w)
 	c.emitData(w)
@@ -1275,7 +1417,9 @@ func (c *Compiler) compileWindows(w io.Writer) error {
 	c.emitPrintln(w)
 	c.emitPrintFloat(w)
 	c.emitPrintlnStr(w)
+	c.emitPrintVal(w)
 	c.emitStrHelpers(w)
+	c.emitArrayHelpers(w)
 	c.emitIOHelpers(w)
 	c.emitRand(w)
 	c.emitData(w)
@@ -2071,6 +2215,195 @@ func (c *Compiler) emitPrintlnStrWindows(w io.Writer) {
 	write(w, "")
 }
 
+// __print_val(rdi=tag, rsi=payload) -> rax (value for INT, 0 otherwise).
+func (c *Compiler) emitPrintVal(w io.Writer) {
+	if !c.usesPrint {
+		return
+	}
+	write(w, "__print_val:")
+	write(w, "  subq $40, %rsp", "spills for array iteration + 16B align")
+	write(w, "  testq %rdi, %rdi", "INT?")
+	write(w, "  jz .Lpv_int")
+	write(w, "  cmpq $2, %rdi", "FLOAT?")
+	write(w, "  je .Lpv_float")
+	write(w, "  cmpq $3, %rdi", "ARRAY?")
+	write(w, "  je .Lpv_array")
+	// STR: rsi = heap obj ptr
+	if runtime.GOOS == "windows" {
+		write(w, "  movq 8(%rsi), %rdx")
+		write(w, "  leaq 16(%rsi), %rcx")
+	} else {
+		write(w, "  movq 8(%rsi), %rdx")
+		write(w, "  leaq 16(%rsi), %rdi")
+		write(w, "  movq %rdx, %rsi")
+	}
+	write(w, "  call __print_str")
+	write(w, "  xorq %rax, %rax")
+	write(w, "  addq $40, %rsp")
+	write(w, "  ret")
+	write(w, ".Lpv_int:")
+	if runtime.GOOS == "windows" {
+		write(w, "  movq %rsi, %rcx")
+	} else {
+		write(w, "  movq %rsi, %rdi")
+	}
+	write(w, "  call __print_int")
+	write(w, "  addq $40, %rsp")
+	write(w, "  ret")
+	write(w, ".Lpv_float:")
+	write(w, "  movq %rsi, %xmm0")
+	write(w, "  call __print_float")
+	write(w, "  xorq %rax, %rax")
+	write(w, "  addq $40, %rsp")
+	write(w, "  ret")
+	write(w, ".Lpv_array:")
+	write(w, "  movq %rsi, 0(%rsp)", "arr obj")
+	write(w, "  movq $0, 8(%rsp)", "i = 0")
+	if runtime.GOOS == "windows" {
+		write(w, "  leaq .Llbrack(%rip), %rcx")
+		write(w, "  movq $1, %rdx")
+	} else {
+		write(w, "  leaq .Llbrack(%rip), %rdi")
+		write(w, "  movq $1, %rsi")
+	}
+	write(w, "  call __print_str")
+	write(w, ".Lpv_arr_loop:")
+	write(w, "  movq 0(%rsp), %r10", "arr obj")
+	write(w, "  movq 8(%rsp), %r11", "i")
+	write(w, "  cmpq 8(%r10), %r11", "i >= len?")
+	write(w, "  jae .Lpv_arr_end")
+	write(w, "  testq %r11, %r11")
+	write(w, "  jz .Lpv_arr_elem")
+	if runtime.GOOS == "windows" {
+		write(w, "  leaq .Lcomma_sp(%rip), %rcx")
+		write(w, "  movq $2, %rdx")
+	} else {
+		write(w, "  leaq .Lcomma_sp(%rip), %rdi")
+		write(w, "  movq $2, %rsi")
+	}
+	write(w, "  call __print_str")
+	write(w, ".Lpv_arr_elem:")
+	write(w, "  movq 0(%rsp), %r10")
+	write(w, "  movq 8(%rsp), %r11")
+	write(w, "  movq 24(%r10), %rax", "data ptr")
+	write(w, "  shlq $4, %r11")
+	write(w, "  movq (%rax,%r11), %rdi", "elem tag")
+	write(w, "  movq 8(%rax,%r11), %rsi", "elem payload")
+	write(w, "  call __print_val")
+	write(w, "  incq 8(%rsp)")
+	write(w, "  jmp .Lpv_arr_loop")
+	write(w, ".Lpv_arr_end:")
+	if runtime.GOOS == "windows" {
+		write(w, "  leaq .Lrbrack(%rip), %rcx")
+		write(w, "  movq $1, %rdx")
+	} else {
+		write(w, "  leaq .Lrbrack(%rip), %rdi")
+		write(w, "  movq $1, %rsi")
+	}
+	write(w, "  call __print_str")
+	write(w, "  xorq %rax, %rax")
+	write(w, "  addq $40, %rsp")
+	write(w, "  ret")
+	write(w, "")
+}
+
+// emitArrayHelpers emits __arr_new, __arr_push, __arr_pop.
+// Array header (32B): +0 refcount, +8 len, +16 cap, +24 data_ptr.
+func (c *Compiler) emitArrayHelpers(w io.Writer) {
+	if !c.usesArray {
+		return
+	}
+	// __arr_new(rdi=len) -> rax=arrObj
+	write(w, "__arr_new:")
+	write(w, "  subq $24, %rsp", "0:len 8:cap 16:hdr")
+	write(w, "  testq %rdi, %rdi")
+	write(w, "  js __idx_oob")
+	write(w, "  movq %rdi, 0(%rsp)", "len")
+	write(w, "  movq $4, %rax")
+	write(w, "  cmpq %rax, %rdi")
+	write(w, "  cmovgq %rdi, %rax", "cap = max(4, len)")
+	write(w, "  movq %rax, 8(%rsp)", "cap")
+	write(w, "  movq $32, %rdi", "header size")
+	write(w, "  call __alloc")
+	write(w, "  movq %rax, 16(%rsp)", "hdr")
+	write(w, "  movq 8(%rsp), %rdi", "cap")
+	write(w, "  shlq $4, %rdi", "cap * 16")
+	write(w, "  call __alloc")
+	write(w, "  movq 16(%rsp), %rdx", "hdr")
+	write(w, "  movq $0, (%rdx)", "refcount = 0")
+	write(w, "  movq 0(%rsp), %rcx", "len")
+	write(w, "  movq %rcx, 8(%rdx)")
+	write(w, "  movq 8(%rsp), %rcx", "cap")
+	write(w, "  movq %rcx, 16(%rdx)")
+	write(w, "  movq %rax, 24(%rdx)", "data_ptr")
+	write(w, "  movq %rdx, %rax")
+	write(w, "  addq $24, %rsp")
+	write(w, "  ret")
+	write(w, "")
+
+	// __arr_push(rdi=arrObj, rsi=tag, rdx=payload) -> rax=newLen
+	write(w, "__arr_push:")
+	write(w, "  subq $40, %rsp", "0:arr 8:tag 16:payload 24:newCap")
+	write(w, "  movq %rdi, 0(%rsp)")
+	write(w, "  movq %rsi, 8(%rsp)")
+	write(w, "  movq %rdx, 16(%rsp)")
+	write(w, "  movq 8(%rdi), %r8", "len")
+	write(w, "  movq 16(%rdi), %r9", "cap")
+	write(w, "  cmpq %r9, %r8")
+	write(w, "  jl .Lap_store")
+	// Grow: newCap = cap == 0 ? 4 : cap * 2
+	write(w, "  movq %r9, %rax")
+	write(w, "  shlq $1, %rax")
+	write(w, "  testq %rax, %rax")
+	write(w, "  jnz .Lap_cap_ok")
+	write(w, "  movq $4, %rax")
+	write(w, ".Lap_cap_ok:")
+	write(w, "  movq %rax, 24(%rsp)")
+	write(w, "  movq %rax, %rdi")
+	write(w, "  shlq $4, %rdi", "newCap * 16")
+	write(w, "  call __alloc", "rax = newData")
+	write(w, "  movq 0(%rsp), %r10", "arr")
+	write(w, "  movq 24(%r10), %rsi", "oldData")
+	write(w, "  movq %rax, %rdi", "newData")
+	write(w, "  movq 8(%r10), %rcx", "len")
+	write(w, "  shlq $4, %rcx", "len * 16 bytes")
+	write(w, "  cld")
+	write(w, "  rep movsb")
+	write(w, "  movq 24(%rsp), %rcx")
+	write(w, "  movq %rcx, 16(%r10)", "update cap")
+	write(w, "  movq %rax, 24(%r10)", "update data_ptr")
+	write(w, ".Lap_store:")
+	write(w, "  movq 0(%rsp), %r10", "arr")
+	write(w, "  movq 8(%r10), %rcx", "len")
+	write(w, "  movq 24(%r10), %rax", "data_ptr")
+	write(w, "  movq %rcx, %r11")
+	write(w, "  shlq $4, %r11", "len * 16")
+	write(w, "  movq 8(%rsp), %r8", "val tag")
+	write(w, "  movq 16(%rsp), %r9", "val payload")
+	write(w, "  movq %r8, (%rax,%r11)")
+	write(w, "  movq %r9, 8(%rax,%r11)")
+	write(w, "  incq %rcx")
+	write(w, "  movq %rcx, 8(%r10)")
+	write(w, "  movq %rcx, %rax", "return newLen")
+	write(w, "  addq $40, %rsp")
+	write(w, "  ret")
+	write(w, "")
+
+	// __arr_pop(rdi=arrObj) -> rdx=tag, rax=payload
+	write(w, "__arr_pop:")
+	write(w, "  movq 8(%rdi), %r8", "len")
+	write(w, "  testq %r8, %r8")
+	write(w, "  jz __idx_oob")
+	write(w, "  decq %r8")
+	write(w, "  movq %r8, 8(%rdi)")
+	write(w, "  movq 24(%rdi), %r9", "data_ptr")
+	write(w, "  shlq $4, %r8")
+	write(w, "  movq (%r9,%r8), %rdx", "tag")
+	write(w, "  movq 8(%r9,%r8), %rax", "payload")
+	write(w, "  ret")
+	write(w, "")
+}
+
 // emitStrHelpers emits __str_concat, __str_cmp, __str_substr, __str_index, __chr.
 func (c *Compiler) emitStrHelpers(w io.Writer) {
 	if c.usesStrConcat {
@@ -2651,6 +2984,14 @@ func (c *Compiler) emitData(w io.Writer) {
 	if c.usesPrintStr {
 		write(w, ".Lsp:")
 		write(w, `.ascii " "`)
+	}
+	if c.usesPrint {
+		write(w, ".Llbrack:")
+		write(w, `.ascii "["`)
+		write(w, ".Lrbrack:")
+		write(w, `.ascii "]"`)
+		write(w, ".Lcomma_sp:")
+		write(w, `.ascii ", "`)
 	}
 	if c.usesArg {
 		write(w, ".Lerr_oob:")
