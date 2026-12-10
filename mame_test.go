@@ -280,6 +280,27 @@ func TestEval(t *testing.T) {
 		{"ceil(-3.0)", nil, -3},
 		{"ceil(-3.7)", nil, -3},
 		{"ceil(5)", nil, 5},
+		{`"a" == "a"`, nil, 1},
+		{`"a" == "b"`, nil, 0},
+		{`"a" != "b"`, nil, 1},
+		{`"abc" < "abd"`, nil, 1},
+		{`"ab" < "abc"`, nil, 1},
+		{`"abc" > "ab"`, nil, 1},
+		{`"abc" <= "abc"`, nil, 1},
+		{`"abc" >= "abd"`, nil, 0},
+		{`len("foo" + "bar")`, nil, 6},
+		{`s = "hi"; s += "!"; s == "hi!"`, nil, 1},
+		{`substr("abcdef", 2, 3) == "cde"`, nil, 1},
+		{`substr("abcdef", 2) == "cdef"`, nil, 1},
+		{`substr("abc", -5, 2) == "ab"`, nil, 1},
+		{`substr("abc", 1, 99) == "bc"`, nil, 1},
+		{`index("hello world", "world")`, nil, 6},
+		{`index("hello", "xyz")`, nil, -1},
+		{`index("hello", "")`, nil, 0},
+		{`byte("ABC", 0)`, nil, 65},
+		{`byte("ABC", 2)`, nil, 67},
+		{`chr(65) == "A"`, nil, 1},
+		{`chr('あ') == "あ"`, nil, 1},
 	}
 
 	for _, tt := range tests {
@@ -583,6 +604,11 @@ func TestCompileString(t *testing.T) {
 		{`println(abs(-2.5))`, "2.5\n"},
 		{`println(sqrt(2.25))`, "1.5\n"},
 		{`println(min(1.5, 2), max(1, 2.5))`, "1.5 2.5\n"},
+		{`println("foo" + "bar")`, "foobar\n"},
+		{`s = "hi"; s += " " + "mame"; println(s)`, "hi mame\n"},
+		{`println(substr("abcdef", 1, 4))`, "bcde\n"},
+		{`println(substr("abcdef", 3))`, "def\n"},
+		{`println(chr(65) + chr(66) + chr('あ'))`, "ABあ\n"},
 	}
 
 	tmpDir := t.TempDir()
@@ -664,7 +690,9 @@ func TestEvalPanic(t *testing.T) {
 		{`float("   ")`, "invalid syntax"},
 		{`1 + "x"`, "invalid operand types"},
 		{`"x" + 1`, "invalid operand types"},
-		{`"a" == "b"`, "invalid operand types"},
+		{`"a" - "b"`, "invalid operand types"},
+		{`byte("abc", 3)`, "index out of range"},
+		{`byte("abc", -1)`, "index out of range"},
 		{`float("1.5") % 2`, "invalid operand types"},
 		{`2 % float("1.5")`, "invalid operand types"},
 		{`1.5 << 1`, "invalid operand types"},
@@ -718,7 +746,9 @@ func TestCompilePanic(t *testing.T) {
 		{`x = float("."); println(0)`, "invalid float syntax"},
 		{`println(1 + "x")`, "invalid operand types"},
 		{`println(float("1.5") % 2)`, "invalid operand types"},
-		{`println("a" == "b")`, "invalid operand types"},
+		{`println("a" - "b")`, "invalid operand types"},
+		{`println(byte("abc", 3))`, "index out of range"},
+		{`println(byte("abc", -1))`, "index out of range"},
 		{`println(1.5 << 1)`, "invalid operand types"},
 		{`println(1 >> 1.5)`, "invalid operand types"},
 		{`println(1 << -1)`, "negative shift amount"},
@@ -845,6 +875,7 @@ func TestEvalCompileMatch(t *testing.T) {
 		{"logic_for_continue", `s = 0; for i = 0; i < 10; i += 1 { if i % 2 == 0 || i == 7 { continue }; if i > 0 && i < 9 { s += i } }; println(s); println(!0); println(!0.0); println(!"")`, nil},
 		{"bitwise_literals", `a = 0b1100_1010; b = 0x0f; println(a & b); println(a | b); println(a ^ b); println(~a); println('Z' - 'A' + 1)`, nil},
 		{"multiarg_and_math", `println(); println("res:", abs(-7), abs(-2.5), min(3, 5), max(1.5, 2), sqrt(9), floor(-3.2), ceil(3.2)); print("a", 1, "b"); println()`, nil},
+		{"strings", `a = "hello"; b = a + " " + "world"; println(b, len(b), b == "hello world", "abc" < "abd", "ab" < "abc"); println(substr(b, 6, 5), substr(b, 6), index(b, "wor"), index(b, "zzz")); println(byte(a, 0), chr(65) + chr('あ'))`, nil},
 	}
 
 	tmpDir := t.TempDir()

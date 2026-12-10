@@ -34,6 +34,12 @@ type Compiler struct {
 	usesOpTypeErr      bool
 	usesNegShift       bool
 	usesSqrtNeg        bool
+	usesIdxOob         bool
+	usesStrConcat      bool
+	usesStrCmp         bool
+	usesStrSubstr      bool
+	usesStrIndex       bool
+	usesChr            bool
 	strLits            []string
 	labelCnt           int
 	loopEndLabels      []string
@@ -52,7 +58,7 @@ type breakSignal struct{ line, col int }
 type continueSignal struct{ line, col int }
 
 func (c *Compiler) usesHeap() bool {
-	return c.usesArg || c.usesIntToStr || c.usesFloatToStr
+	return c.usesArg || c.usesIntToStr || c.usesFloatToStr || c.usesStrConcat || c.usesStrSubstr || c.usesChr
 }
 
 func (c *Compiler) usesFloatRender() bool {
@@ -415,6 +421,73 @@ func (c *Compiler) evalExpr(e Expr) Value {
 			default:
 				panic("invalid operand types")
 			}
+		case "substr":
+			if len(e.Args) != 2 && len(e.Args) != 3 {
+				c.errorAt(e.Line, e.Col, "substr takes 2 or 3 args, got %d", len(e.Args))
+			}
+			sv := c.evalExpr(e.Args[0])
+			startv := c.evalExpr(e.Args[1])
+			if sv.Tag != TagStr || startv.Tag != TagInt {
+				panic("invalid operand types")
+			}
+			start := startv.I
+			length := len(sv.S)
+			if len(e.Args) == 3 {
+				lenv := c.evalExpr(e.Args[2])
+				if lenv.Tag != TagInt {
+					panic("invalid operand types")
+				}
+				length = lenv.I
+			}
+			if start < 0 {
+				start = 0
+			}
+			if start > len(sv.S) {
+				start = len(sv.S)
+			}
+			if length < 0 {
+				length = 0
+			}
+			if start+length > len(sv.S) {
+				length = len(sv.S) - start
+			}
+			return strVal(sv.S[start : start+length])
+		case "index":
+			if len(e.Args) != 2 {
+				c.errorAt(e.Line, e.Col, "index takes 2 args, got %d", len(e.Args))
+			}
+			sv := c.evalExpr(e.Args[0])
+			subv := c.evalExpr(e.Args[1])
+			if sv.Tag != TagStr || subv.Tag != TagStr {
+				panic("invalid operand types")
+			}
+			return intVal(strings.Index(sv.S, subv.S))
+		case "byte":
+			if len(e.Args) != 2 {
+				c.errorAt(e.Line, e.Col, "byte takes 2 args, got %d", len(e.Args))
+			}
+			sv := c.evalExpr(e.Args[0])
+			iv := c.evalExpr(e.Args[1])
+			if sv.Tag != TagStr || iv.Tag != TagInt {
+				panic("invalid operand types")
+			}
+			if iv.I < 0 || iv.I >= len(sv.S) {
+				panic("index out of range")
+			}
+			return intVal(int(sv.S[iv.I]))
+		case "chr":
+			if len(e.Args) != 1 {
+				c.errorAt(e.Line, e.Col, "chr takes 1 arg, got %d", len(e.Args))
+			}
+			nv := c.evalExpr(e.Args[0])
+			if nv.Tag != TagInt {
+				panic("invalid operand types")
+			}
+			r := rune(nv.I)
+			if nv.I < 0 || nv.I > 0x10FFFF {
+				r = '\uFFFD'
+			}
+			return strVal(string(r))
 		}
 		c.errorAt(e.Line, e.Col, "unknown function: %s", e.Name)
 	case *StrLit:
@@ -457,6 +530,24 @@ func (c *Compiler) evalExpr(e Expr) Value {
 		l := c.evalExpr(e.L)
 		r := c.evalExpr(e.R)
 		if l.Tag == TagStr || r.Tag == TagStr {
+			if l.Tag == TagStr && r.Tag == TagStr {
+				switch e.Op {
+				case TOK_PLUS:
+					return strVal(l.S + r.S)
+				case TOK_EQ:
+					return boolVal(l.S == r.S)
+				case TOK_NE:
+					return boolVal(l.S != r.S)
+				case TOK_LT:
+					return boolVal(l.S < r.S)
+				case TOK_LE:
+					return boolVal(l.S <= r.S)
+				case TOK_GT:
+					return boolVal(l.S > r.S)
+				case TOK_GE:
+					return boolVal(l.S >= r.S)
+				}
+			}
 			panic("invalid operand types")
 		}
 		if e.Op == TOK_MOD {
@@ -661,6 +752,12 @@ func (c *Compiler) Compile(w io.Writer) (err error) {
 	c.usesOpTypeErr = false
 	c.usesNegShift = false
 	c.usesSqrtNeg = false
+	c.usesIdxOob = false
+	c.usesStrConcat = false
+	c.usesStrCmp = false
+	c.usesStrSubstr = false
+	c.usesStrIndex = false
+	c.usesChr = false
 	c.usesRand = false
 	c.usesPrintFloat = false
 
