@@ -126,6 +126,7 @@ func cmdRun(args []string) {
 	}
 
 	cmd := exec.Command(exeFile, runtimeArgs...)
+	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
