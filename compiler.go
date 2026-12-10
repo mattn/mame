@@ -28,6 +28,7 @@ type Compiler struct {
 	localOffsets       map[string]int
 	globalTypes        map[string]int
 	varTypes           map[string]int
+	targetOS           string
 	args               []string
 	usesArg        bool
 	usesPrint      bool
@@ -75,6 +76,17 @@ type returnSignal struct {
 	val  Value
 	line int
 	col  int
+}
+
+func (c *Compiler) SetTargetOS(goos string) {
+	c.targetOS = goos
+}
+
+func (c *Compiler) goos() string {
+	if c.targetOS != "" {
+		return c.targetOS
+	}
+	return runtime.GOOS
 }
 
 func (c *Compiler) usesHeap() bool {
@@ -997,8 +1009,12 @@ func (c *Compiler) Compile(w io.Writer) (err error) {
 	c.usesPrint = false
 	c.usesPrintFloat = false
 
-	if runtime.GOOS == "windows" {
+	switch c.goos() {
+	case "windows":
 		return c.compileWindows(w)
+	case "darwin":
+		return c.compileDarwin(w)
+	default:
+		return c.compileLinux(w)
 	}
-	return c.compileLinux(w)
 }

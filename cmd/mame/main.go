@@ -44,7 +44,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  mame asm     [-e expr] [file]")
+	fmt.Fprintln(os.Stderr, "  mame asm     [-target os] [-e expr] [file]")
 	fmt.Fprintln(os.Stderr, "  mame compile [-o out] [-e expr] [file]")
 	fmt.Fprintln(os.Stderr, "  mame run     [-e expr] [file] [args...]")
 	fmt.Fprintln(os.Stderr, "  mame eval    [-e expr] [file] [args...]")
@@ -88,7 +88,11 @@ func loadCompiler(fs *flag.FlagSet, args []string) (*mame.Compiler, []string) {
 
 func cmdAsm(args []string) {
 	fs := flag.NewFlagSet("asm", flag.ExitOnError)
+	target := fs.String("target", "", "target OS (linux, windows, darwin)")
 	compiler, _ := loadCompiler(fs, args)
+	if *target != "" {
+		compiler.SetTargetOS(*target)
+	}
 	if err := compiler.Compile(os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -177,6 +181,13 @@ func buildExe(compiler *mame.Compiler, exePath, tmpDir string) error {
 	}
 	if err := f.Close(); err != nil {
 		return err
+	}
+
+	if runtime.GOOS == "darwin" {
+		if out, err := exec.Command("clang", "-x", "assembler", asmFile, "-o", exePath).CombinedOutput(); err != nil {
+			return fmt.Errorf("clang failed: %v\n%s", err, out)
+		}
+		return nil
 	}
 
 	if out, err := exec.Command("as", "-64", asmFile, "-o", objFile).CombinedOutput(); err != nil {

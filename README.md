@@ -1,27 +1,47 @@
 # mame
 
-A tiny toy compiler that translates expressions into GAS (GNU Assembler) format x86-64 assembly code.
+A tiny dynamically-typed toy language and compiler that translates source code into GAS (GNU Assembler) x86-64 assembly and standalone native executables.
 
-Supports both Linux and Windows.
+Supports **Linux**, **Windows**, and **macOS** (x86-64).
 
 ## Features
 
-- Arithmetic: `+`, `-`, `*`, `/`, `%`, parentheses, operator precedence
-- Variables: `x = expr` — can hold int or string (no operations on strings yet)
-- Multiple statements separated by `;` or newlines
-- Line comments with `#`
-- `break` exits the innermost `while` loop
-- Command-line arguments via `arg(N)` (1-indexed, returns string) and `narg()` for the count
-- `int(s)` to parse a string as integer; `str(n)` to format an int as string; `len(s)` for byte length
-- `rand()` returns a non-negative 63-bit random int (libc-free: Linux `getrandom`, Windows `RtlGenRandom`)
-- `println(expr)` / `print(expr)` builtins: prints the value (int or string)
+- **Types (16-byte tagged dynamic values)**:
+  - 64-bit signed integers (decimal, `0x` hex, `0b` binary, `0o` octal, `_` digit separators, character literals `'A'` / `'\n'`)
+  - IEEE 754 `float64` literals (`3.14`) with automatic int→float promotion
+  - UTF-8 strings (`"hello\n"`, escapes `\n`, `\t`, `\\`, `\"`) with `+` concatenation and lexicographical comparisons
+  - Dynamic arrays/slices (`[1, 2, 3]`, nested arrays, `a[i]`, `a[i] = v`, `a[i] += v`)
+- **Operators**:
+  - Arithmetic: `+`, `-`, `*`, `/`, `%`, unary `+`, `-`
+  - Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=`
+  - Logical (short-circuit): `&&`, `||`, `!`
+  - Bitwise: `&`, `|`, `^`, `~`, `<<`, `>>`
+  - Compound assignments: `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`, `&=`, `|=`, `^=`
+- **Control flow**:
+  - `if` / `else if` / `else`
+  - `while` and Go-style `for` (`for init; cond; post { ... }`, `for cond { ... }`, `for { ... }`)
+  - `break`, `continue`
+  - Multiple statements separated by `;` or newlines; `#` line comments
+- **User-defined functions**:
+  - `func name(a, b) { ... }` with `return` / `return expr`, local stack frames, recursion, and mutual recursion
+- **Builtins**:
+  - I/O: `print(...)`, `println(...)` (0 or more args), `readline()`, `read_file(path)`, `write_file(path, content)`
+  - Conversions & length: `int(x)`, `float(x)`, `str(x)`, `len(s_or_arr)`
+  - Math: `abs(x)`, `min(a, b)`, `max(a, b)`, `sqrt(x)`, `floor(x)`, `ceil(x)`
+  - Strings: `substr(s, start[, len])`, `index(s, sub)`, `byte(s, i)`, `chr(n)`
+  - Arrays: `array(n)`, `push(a, v)`, `pop(a)`
+  - CLI & misc: `arg(N)` (1-indexed), `narg()`, `rand()` (non-negative 63-bit random int), `panic(msg)`
+- **Compiler & runtime**:
+  - Line and column numbers on lex/parse/compile errors (`line:col: message`)
+  - Constant folding, dead-branch elimination, and static type tracking to elide runtime tag dispatch
+  - 16-byte-aligned heap with freelist reuse and dynamic OS chunk growth (`mmap` on Linux/macOS, `VirtualAlloc` on Windows)
+  - Built-in AST interpreter (`mame eval`) matching compiled output
 
 ## Requirements
 
 - Go (to build the compiler)
-- GNU `as` (assembler)
-- GNU `ld` (linker)
-  - On Windows, `-lkernel32 -lshell32` are linked
+- Linux / Windows: GNU `as` and GNU `ld` (Windows links `-lkernel32 -lshell32 -ladvapi32`)
+- macOS: `clang` (Xcode Command Line Tools)
 
 ## Building
 
@@ -32,47 +52,36 @@ go build ./cmd/mame
 ## Usage
 
 ```
-mame asm     [-e expr] [file]
+mame asm     [-target os] [-e expr] [file]
 mame compile [-o out] [-e expr] [file]
 mame run     [-e expr] [file] [args...]
 mame eval    [-e expr] [file] [args...]
+mame version
 ```
 
 - A `file` argument is the default source. Use `-e expr` to pass source inline instead.
-- `asm`: prints generated assembly to stdout
-- `compile`: assembles (`as`) and links (`ld`) into a standalone executable (default output: `a.out` / `a.exe`)
+- `asm`: prints generated assembly to stdout (use `-target linux|windows|darwin` to inspect cross-target output)
+- `compile`: assembles and links into a standalone executable (default output: `a.out` / `a.exe`)
 - `run`: compiles to a temp executable and runs it immediately
-- `eval`: evaluates in-process via the built-in interpreter (no asm pipeline; useful for quick checks)
+- `eval`: evaluates in-process via the built-in interpreter (no asm pipeline)
 
 ### Quick start
 
 ```sh
 ./mame run -e 'println(3*4+5)'
 # 17
+
+./mame run -e 'func fib(n) { if n <= 1 { return n }; return fib(n-1) + fib(n-2) }; println(fib(10))'
+# 55
+
+./mame run -e 'a = []; for i = 1; i <= 5; i += 1 { push(a, i * i) }; println(a)'
+# [1, 4, 9, 16, 25]
+
+./mame run -e 'println("hello " + arg(1))' mame
+# hello mame
 ```
 
-### Pass arguments
-
-```sh
-./mame run -e 'println(int(arg(1)) * int(arg(2)))' 6 7
-# 42
-
-./mame run -e 'println(arg(1))' hello
-# hello
-```
-
-### Read from file
-
-```sh
-echo 'x = 10
-y = 20
-println(x + y)' > prog.mame
-
-./mame run prog.mame
-# 30
-```
-
-### Compile to a file
+### Compile to a standalone executable
 
 ```sh
 ./mame compile -o hello -e 'println("Hello")'
@@ -80,54 +89,10 @@ println(x + y)' > prog.mame
 # Hello
 ```
 
-### Manual pipeline
-
-```sh
-./mame asm -e 'println((2+3)*4)' | as -64 - -o out.o
-ld out.o -o out                  # Linux
-# ld out.o -o out.exe -lkernel32 -lshell32   # Windows
-./out
-# 20
-```
-
-## Examples
-
-```sh
-./mame run -e 'println(10 % 3)'           # 1
-./mame run -e 'x = 5; println(x * x)'     # 25
-./mame run -e 'println(int(arg(1)) + 1)' 41    # 42
-./mame run -e 'i=1;while i<=narg() {println(arg(i));i=i+1}' alpha beta gamma
-./mame run -e 'print("Fizz");println("Buzz")'   # FizzBuzz
-```
-
 ## How it works
 
-1. Lexes the input into tokens
-2. Parses tokens into an AST (`Program`, `Stmt`, `Expr`)
-3. Walks the AST to emit x86-64 assembly using a stack-based evaluation strategy
-4. Emits platform-specific runtime helpers (`__atoi` for `$N`, `__println_int` for `println`) as needed
-5. Pipes the assembly to `as` and links with `ld` to produce a standalone executable
-
-## TODO: how should strings be supported?
-
-Adding string values introduces a design choice that significantly changes the
-language's character. Roughly, the options are:
-
-- **Level 1 — string literals only as `println` arguments.** Strings cannot be
-  assigned to variables or appear in expressions; `println("Fizz")` is a
-  syntactic form. Values stay 8 bytes, no type system needed. Sufficient for
-  FizzBuzz.
-- **Level 2 — statically typed strings.** Variables can hold a string, but the
-  type is fixed at first assignment. Mixing types (`x = "a"; if x < 5`) is a
-  compile-time error. Requires a type-inference pass.
-- **Level 3 — dynamic typing, runtime errors on mismatch.** Each value carries
-  a runtime type tag (16 B per slot). Operators check the tag at runtime; type
-  mismatches raise an error mid-execution. Lua-like.
-- **Level 4 — dynamic typing with implicit coercion.** Like Level 3 but
-  comparisons across types silently coerce. JavaScript-like; semantics get
-  hairy fast.
-
-Level 1 is the most natural fit for the current style of the project. Levels 2+
-shift mame from "tiny calculator that emits asm" to "a real language with a
-type system", which is a deliberate design jump worth discussing before
-committing to.
+1. Lexes the input into tokens with 1-based line/column positions (`lexer.go`)
+2. Parses tokens into an AST (`ast.go`)
+3. Optimizes the AST via constant folding, dead-branch elimination, and per-scope static type inference (`optimize.go`)
+4. Emits x86-64 assembly using a 16-byte tagged-slot stack machine and platform-specific runtime helpers (`codegen.go`), or evaluates directly via the interpreter (`compiler.go`)
+5. Assembles and links into a standalone native executable (`cmd/mame/main.go`)
