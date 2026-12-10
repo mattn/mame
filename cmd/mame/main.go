@@ -79,20 +79,29 @@ func loadCompiler(fs *flag.FlagSet, args []string) (*mame.Compiler, []string) {
 	}
 
 	compiler := mame.NewCompiler(src)
-	compiler.Lex()
+	if err := compiler.LexErr(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	return compiler, runtimeArgs
 }
 
 func cmdAsm(args []string) {
 	fs := flag.NewFlagSet("asm", flag.ExitOnError)
 	compiler, _ := loadCompiler(fs, args)
-	compiler.Compile(os.Stdout)
+	if err := compiler.Compile(os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 }
 
 func cmdEval(args []string) {
 	fs := flag.NewFlagSet("eval", flag.ExitOnError)
 	compiler, runtimeArgs := loadCompiler(fs, args)
-	compiler.Eval(runtimeArgs...)
+	if _, err := compiler.EvalErr(runtimeArgs...); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 }
 
 func cmdRun(args []string) {

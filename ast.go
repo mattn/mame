@@ -20,6 +20,8 @@ type UnaryOp struct {
 type CallExpr struct {
 	Name string
 	Args []Expr
+	Line int
+	Col  int
 }
 
 func (*NumLit) exprNode()   {}
@@ -52,8 +54,14 @@ type ForStmt struct {
 	Post Stmt
 	Body []Stmt
 }
-type BreakStmt struct{}
-type ContinueStmt struct{}
+type BreakStmt struct {
+	Line int
+	Col  int
+}
+type ContinueStmt struct {
+	Line int
+	Col  int
+}
 
 func (*AssignStmt) stmtNode()   {}
 func (*ExprStmt) stmtNode()     {}
@@ -66,6 +74,23 @@ func (*ContinueStmt) stmtNode() {}
 type Program struct{ Stmts []Stmt }
 
 func (c *Compiler) Parse() *Program {
+	prog, err := c.ParseErr()
+	if err != nil {
+		panic(err.Error())
+	}
+	return prog
+}
+
+func (c *Compiler) ParseErr() (prog *Program, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if ce, ok := r.(*CompileError); ok {
+				err = ce
+				return
+			}
+			panic(r)
+		}
+	}()
 	c.tokenPos = 0
 	c.usesArg = false
 	c.usesStrToInt = false
@@ -73,7 +98,7 @@ func (c *Compiler) Parse() *Program {
 	c.usesFloatToStr = false
 	c.usesPrint = false
 	c.usesPrintStr = false
-	prog := &Program{}
+	prog = &Program{}
 	for {
 		for c.peek().Type == TOK_SEMI {
 			c.consume(TOK_SEMI)
@@ -84,7 +109,7 @@ func (c *Compiler) Parse() *Program {
 		prog.Stmts = append(prog.Stmts, c.parseStmt())
 	}
 	c.program = prog
-	return prog
+	return prog, nil
 }
 
 func compoundAssignOp(t TokenType) (TokenType, bool) {
@@ -144,12 +169,12 @@ func (c *Compiler) parseStmt() Stmt {
 		return c.parseFor()
 	}
 	if c.peek().Type == TOK_IDENT && c.peek().Name == "break" {
-		c.consume(TOK_IDENT)
-		return &BreakStmt{}
+		tok := c.consume(TOK_IDENT)
+		return &BreakStmt{Line: tok.Line, Col: tok.Col}
 	}
 	if c.peek().Type == TOK_IDENT && c.peek().Name == "continue" {
-		c.consume(TOK_IDENT)
-		return &ContinueStmt{}
+		tok := c.consume(TOK_IDENT)
+		return &ContinueStmt{Line: tok.Line, Col: tok.Col}
 	}
 	return c.parseSimpleStmt()
 }
@@ -196,7 +221,8 @@ func (c *Compiler) parseFor() *ForStmt {
 		if c.peek().Type == TOK_LBRACE {
 			es, ok := first.(*ExprStmt)
 			if !ok {
-				panic("expected ';' after for init statement")
+				tok := c.peek()
+				c.errorAt(tok.Line, tok.Col, "expected ';' after for init statement")
 			}
 			return &ForStmt{Cond: es.X, Body: c.parseBlock()}
 		}
@@ -372,7 +398,8 @@ func (c *Compiler) parseFactor() Expr {
 		return &StrLit{Value: c.consume(TOK_STRING).Name}
 	}
 	if c.peek().Type == TOK_IDENT {
-		name := c.consume(TOK_IDENT).Name
+		tok := c.consume(TOK_IDENT)
+		name := tok.Name
 		if c.peek().Type == TOK_LPAREN {
 			c.consume(TOK_LPAREN)
 			var args []Expr
@@ -382,33 +409,33 @@ func (c *Compiler) parseFactor() Expr {
 			c.consume(TOK_RPAREN)
 			if name == "arg" {
 				if len(args) != 1 {
-					panic("arg takes 1 argument")
+					c.errorAt(tok.Line, tok.Col, "arg takes 1 argument")
 				}
 				c.usesArg = true
 				return &ArgRef{Index: args[0]}
 			}
 			if name == "narg" {
 				if len(args) != 0 {
-					panic("narg takes no arguments")
+					c.errorAt(tok.Line, tok.Col, "narg takes no arguments")
 				}
 				c.usesArg = true
 				return &NargExpr{}
 			}
 			if name == "int" {
 				if len(args) != 1 {
-					panic("int takes 1 argument")
+					c.errorAt(tok.Line, tok.Col, "int takes 1 argument")
 				}
 				c.usesStrToInt = true
 			}
 			if name == "float" {
 				if len(args) != 1 {
-					panic("float takes 1 argument")
+					c.errorAt(tok.Line, tok.Col, "float takes 1 argument")
 				}
 				c.usesStrToFloat = true
 			}
 			if name == "str" {
 				if len(args) != 1 {
-					panic("str takes 1 argument")
+					c.errorAt(tok.Line, tok.Col, "str takes 1 argument")
 				}
 				c.usesIntToStr = true
 				c.usesFloatToStr = true
@@ -425,7 +452,7 @@ func (c *Compiler) parseFactor() Expr {
 					c.usesPrintStr = true
 				}
 			}
-			return &CallExpr{Name: name, Args: args}
+			return &CallExpr{Name: name, Args: args, Line: tok.Line, Col: tok.Col}
 		}
 		return &VarRef{Name: name}
 	}
@@ -435,5 +462,7 @@ func (c *Compiler) parseFactor() Expr {
 		c.consume(TOK_RPAREN)
 		return e
 	}
-	panic("unexpected token")
+	tok := c.peek()
+	c.errorAt(tok.Line, tok.Col, "unexpected token: %s", tok.Type)
+	return nil
 }
