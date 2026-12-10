@@ -10,7 +10,8 @@ import (
 
 const (
 	commentColumn = 32
-	heapSize      = 1 << 20 // 1 MiB bump heap
+	heapSize      = 1 << 20 // 1 MiB initial BSS heap chunk
+	heapGrowSize  = 4 << 20 // 4 MiB OS-allocated expansion chunk
 	ioBufSize     = 65536
 	pathBufSize   = 4096
 	// floatPrintDigits is the number of fractional digits computed when
@@ -1506,7 +1507,7 @@ func (c *Compiler) compileWindows(w io.Writer) error {
 		write(w, "buffer:")
 		write(w, fmt.Sprintf(".space %d", numericBufSize()), "buffer for number")
 	}
-	if c.usesPrint || c.usesPrintStr || c.usesArg || c.usesPanic || c.usesReadline || c.usesReadFile || c.usesWriteFile {
+	if c.usesPrint || c.usesPrintStr || c.usesArg || c.usesPanic || c.usesHeap() || c.usesReadline || c.usesReadFile || c.usesWriteFile {
 		write(w, "written:")
 		write(w, ".space 8", "Bytes written")
 	}
@@ -1533,10 +1534,15 @@ func (c *Compiler) emitHeapBss(w io.Writer) {
 	if !c.usesHeap() {
 		return
 	}
-	write(w, "__heap_off:")
-	write(w, ".space 8", "current bump offset (init 0)")
+	write(w, "__heap_cur:")
+	write(w, ".space 8", "current chunk bump pointer (init 0)")
+	write(w, "__heap_end:")
+	write(w, ".space 8", "current chunk end pointer")
+	write(w, "__heap_free:")
+	write(w, ".space 8", "freelist head pointer")
+	write(w, ".align 16")
 	write(w, "__heap:")
-	write(w, fmt.Sprintf(".space %d", heapSize), "bump heap")
+	write(w, fmt.Sprintf(".space %d", heapSize), "initial bump heap chunk")
 }
 
 func (c *Compiler) emitWindowsArgvPreamble(w io.Writer) {
@@ -1686,17 +1692,120 @@ func (c *Compiler) emitStrToInt(w io.Writer) {
 	write(w, "")
 }
 
-// __alloc(rdi=size) -> rax=ptr. BSS bump allocator. Leaf, never frees.
+// __alloc(rdi=size) -> rax=16B-aligned zeroed ptr. Checks freelist first,
+// then bumps from the active chunk, expanding via OS mmap / VirtualAlloc when
+// the current chunk is exhausted. Each block has a 16-byte header [-16:size, -8:next].
 func (c *Compiler) emitAlloc(w io.Writer) {
 	if !c.usesHeap() {
 		return
 	}
 	write(w, "__alloc:")
-	write(w, "  movq __heap_off(%rip), %rax", "current offset")
-	write(w, "  leaq __heap(%rip), %rdx", "heap base")
-	write(w, "  addq %rdx, %rax", "ptr = base + offset")
-	write(w, "  addq %rdi, __heap_off(%rip)", "advance offset by size")
-	write(w, "  ret", "Return")
+	write(w, "  subq $56, %rsp", "32B shadow + 24B spills (16B aligned)")
+	write(w, "  addq $15, %rdi", "round up to 16-byte boundary")
+	write(w, "  andq $-16, %rdi")
+	write(w, "  testq %rdi, %rdi")
+	write(w, "  jnz .Lalloc_sz_ok")
+	write(w, "  movq $16, %rdi", "minimum block size = 16")
+	write(w, ".Lalloc_sz_ok:")
+	write(w, "  movq %rdi, 32(%rsp)", "spill requested size")
+	// 1. Search freelist for a block with size <= block.size <= size*2.
+	write(w, "  leaq __heap_free(%rip), %r10", "prev = &__heap_free")
+	write(w, "  movq (%r10), %r11", "cur = *prev")
+	write(w, ".Lalloc_fl_loop:")
+	write(w, "  testq %r11, %r11")
+	write(w, "  jz .Lalloc_bump")
+	write(w, "  movq 0(%r11), %rax", "block.size")
+	write(w, "  cmpq %rdi, %rax")
+	write(w, "  jb .Lalloc_fl_next")
+	write(w, "  movq %rdi, %rcx")
+	write(w, "  shlq $1, %rcx", "size * 2")
+	write(w, "  cmpq %rcx, %rax")
+	write(w, "  ja .Lalloc_fl_next")
+	// Unlink and zero-fill reused block.
+	write(w, "  movq 8(%r11), %rdx", "cur.next")
+	write(w, "  movq %rdx, (%r10)", "*prev = cur.next")
+	write(w, "  movq $0, 8(%r11)")
+	write(w, "  leaq 16(%r11), %rdi", "dst = user ptr")
+	write(w, "  movq %rax, %rcx", "bytes = block.size")
+	write(w, "  xorl %eax, %eax")
+	write(w, "  cld")
+	write(w, "  rep stosb", "zero-init reused block")
+	write(w, "  leaq 16(%r11), %rax")
+	write(w, "  addq $56, %rsp")
+	write(w, "  ret")
+	write(w, ".Lalloc_fl_next:")
+	write(w, "  leaq 8(%r11), %r10", "prev = &cur.next")
+	write(w, "  movq 8(%r11), %r11", "cur = cur.next")
+	write(w, "  jmp .Lalloc_fl_loop")
+	// 2. Bump-allocate from current chunk, initializing BSS chunk lazily.
+	write(w, ".Lalloc_bump:")
+	write(w, "  movq __heap_cur(%rip), %r8")
+	write(w, "  testq %r8, %r8")
+	write(w, "  jnz .Lalloc_has_chunk")
+	write(w, "  leaq __heap(%rip), %r8")
+	write(w, "  movq %r8, __heap_cur(%rip)")
+	write(w, fmt.Sprintf("  leaq %d(%%r8), %%r9", heapSize))
+	write(w, "  movq %r9, __heap_end(%rip)")
+	write(w, ".Lalloc_has_chunk:")
+	write(w, "  movq 32(%rsp), %rcx", "size")
+	write(w, "  addq $16, %rcx", "total = size + 16 header")
+	write(w, "  leaq (%r8,%rcx,1), %r9", "newCur = cur + total")
+	write(w, "  cmpq __heap_end(%rip), %r9")
+	write(w, "  jbe .Lalloc_commit")
+	// 3. Expand heap via OS chunk allocation (zeroed by OS).
+	write(w, "  movq %rcx, %rax")
+	write(w, "  addq $4095, %rax")
+	write(w, "  andq $-4096, %rax", "page-align total")
+	write(w, fmt.Sprintf("  movq $%d, %%rdx", heapGrowSize))
+	write(w, "  cmpq %rdx, %rax")
+	write(w, "  cmovbq %rdx, %rax", "chunk = max(4MiB, total)")
+	write(w, "  movq %rax, 40(%rsp)", "spill chunkSize")
+	if runtime.GOOS == "windows" {
+		write(w, "  xorq %rcx, %rcx", "lpAddress = NULL")
+		write(w, "  movq %rax, %rdx", "dwSize = chunkSize")
+		write(w, "  movq $0x3000, %r8", "MEM_COMMIT | MEM_RESERVE")
+		write(w, "  movq $0x04, %r9", "PAGE_READWRITE")
+		write(w, "  call VirtualAlloc")
+		write(w, "  testq %rax, %rax")
+		write(w, "  jz __oom")
+	} else {
+		write(w, "  movq %rax, %rsi", "length = chunkSize")
+		write(w, "  xorq %rdi, %rdi", "addr = NULL")
+		write(w, "  movq $3, %rdx", "PROT_READ | PROT_WRITE")
+		write(w, "  movq $0x22, %r10", "MAP_PRIVATE | MAP_ANONYMOUS")
+		write(w, "  movq $-1, %r8", "fd = -1")
+		write(w, "  xorq %r9, %r9", "offset = 0")
+		write(w, "  movq $9, %rax", "SYS_mmap")
+		write(w, "  syscall")
+		write(w, "  cmpq $-4095, %rax")
+		write(w, "  jae __oom")
+	}
+	write(w, "  movq %rax, %r8", "cur = new chunk")
+	write(w, "  movq 40(%rsp), %rcx", "chunkSize")
+	write(w, "  leaq (%rax,%rcx,1), %rdx")
+	write(w, "  movq %rdx, __heap_end(%rip)")
+	write(w, "  movq 32(%rsp), %rcx", "size")
+	write(w, "  addq $16, %rcx", "total")
+	write(w, "  leaq (%r8,%rcx,1), %r9", "newCur")
+	write(w, ".Lalloc_commit:")
+	write(w, "  movq %r9, __heap_cur(%rip)")
+	write(w, "  movq 32(%rsp), %rcx", "size")
+	write(w, "  movq %rcx, 0(%r8)", "block.size = size")
+	write(w, "  movq $0, 8(%r8)", "block.next = 0")
+	write(w, "  leaq 16(%r8), %rax", "return user ptr")
+	write(w, "  addq $56, %rsp")
+	write(w, "  ret")
+	write(w, "")
+	// __free(rdi=user_ptr): push block onto freelist for reuse.
+	write(w, "__free:")
+	write(w, "  testq %rdi, %rdi")
+	write(w, "  jz .Lfree_ret")
+	write(w, "  subq $16, %rdi", "block header")
+	write(w, "  movq __heap_free(%rip), %rax")
+	write(w, "  movq %rax, 8(%rdi)", "block.next = head")
+	write(w, "  movq %rdi, __heap_free(%rip)", "head = block")
+	write(w, ".Lfree_ret:")
+	write(w, "  ret")
 	write(w, "")
 }
 
@@ -1886,7 +1995,7 @@ func (c *Compiler) emitArgOob(w io.Writer) {
 // returns. Linux args: rdi=ptr, rsi=len. Windows args: rcx=ptr, rdx=len.
 // __div_zero is a small trampoline used by div/mod runtime checks.
 func (c *Compiler) emitPanic(w io.Writer) {
-	if !c.usesPanic {
+	if !c.usesPanic && !c.usesHeap() {
 		return
 	}
 	if runtime.GOOS == "windows" {
@@ -1952,6 +2061,13 @@ func (c *Compiler) emitPanic(w io.Writer) {
 			write(w, "  jmp __panic", "Tail-call panic")
 			write(w, "")
 		}
+		if c.usesHeap() {
+			write(w, "__oom:")
+			write(w, "  leaq .Lerr_oom(%rip), %rcx", "Buffer")
+			write(w, "  movq $13, %rdx", "Length")
+			write(w, "  jmp __panic", "Tail-call panic")
+			write(w, "")
+		}
 		return
 	}
 	write(w, "__panic:")
@@ -2006,6 +2122,13 @@ func (c *Compiler) emitPanic(w io.Writer) {
 		write(w, "__io_err:")
 		write(w, "  leaq .Lerr_io(%rip), %rdi", "Buffer")
 		write(w, "  movq $8, %rsi", "Length")
+		write(w, "  jmp __panic", "Tail-call panic")
+		write(w, "")
+	}
+	if c.usesHeap() {
+		write(w, "__oom:")
+		write(w, "  leaq .Lerr_oom(%rip), %rdi", "Buffer")
+		write(w, "  movq $13, %rsi", "Length")
 		write(w, "  jmp __panic", "Tail-call panic")
 		write(w, "")
 	}
@@ -2442,6 +2565,7 @@ func (c *Compiler) emitArrayHelpers(w io.Writer) {
 	write(w, "  call __alloc", "rax = newData")
 	write(w, "  movq 0(%rsp), %r10", "arr")
 	write(w, "  movq 24(%r10), %rsi", "oldData")
+	write(w, "  movq %rsi, 32(%rsp)", "spill oldData for __free")
 	write(w, "  movq %rax, %rdi", "newData")
 	write(w, "  movq 8(%r10), %rcx", "len")
 	write(w, "  shlq $4, %rcx", "len * 16 bytes")
@@ -2450,6 +2574,8 @@ func (c *Compiler) emitArrayHelpers(w io.Writer) {
 	write(w, "  movq 24(%rsp), %rcx")
 	write(w, "  movq %rcx, 16(%r10)", "update cap")
 	write(w, "  movq %rax, 24(%r10)", "update data_ptr")
+	write(w, "  movq 32(%rsp), %rdi", "oldData")
+	write(w, "  call __free", "return old backing buffer to freelist")
 	write(w, ".Lap_store:")
 	write(w, "  movq 0(%rsp), %r10", "arr")
 	write(w, "  movq 8(%r10), %rcx", "len")
@@ -3045,7 +3171,7 @@ func (c *Compiler) emitRand(w io.Writer) {
 }
 
 func (c *Compiler) emitData(w io.Writer) {
-	if len(c.strLits) == 0 && !c.usesPrintStr && !c.usesArg && !c.usesPanic && !c.usesStrToFloat && !c.usesFloatRender() && !c.usesOpTypeErr && !c.usesNegShift && !c.usesSqrtNeg && !c.usesIdxOob && !c.usesIOErr {
+	if len(c.strLits) == 0 && !c.usesPrintStr && !c.usesArg && !c.usesPanic && !c.usesHeap() && !c.usesStrToFloat && !c.usesFloatRender() && !c.usesOpTypeErr && !c.usesNegShift && !c.usesSqrtNeg && !c.usesIdxOob && !c.usesIOErr {
 		return
 	}
 	write(w, ".data")
@@ -3055,7 +3181,7 @@ func (c *Compiler) emitData(w io.Writer) {
 		write(w, fmt.Sprintf(".quad %d", len(s)), "len")
 		write(w, fmt.Sprintf(".ascii %q", s))
 	}
-	if c.usesPrintStr || c.usesPanic {
+	if c.usesPrintStr || c.usesPanic || c.usesHeap() {
 		write(w, ".Lnl:")
 		write(w, `.ascii "\n"`)
 	}
@@ -3075,7 +3201,7 @@ func (c *Compiler) emitData(w io.Writer) {
 		write(w, ".Lerr_oob:")
 		write(w, `.ascii "arg out of range\n"`)
 	}
-	if c.usesPanic {
+	if c.usesPanic || c.usesHeap() {
 		write(w, ".Lerr_div:")
 		write(w, `.ascii "division by zero"`)
 	}
@@ -3098,6 +3224,10 @@ func (c *Compiler) emitData(w io.Writer) {
 	if c.usesIOErr {
 		write(w, ".Lerr_io:")
 		write(w, `.ascii "io error"`)
+	}
+	if c.usesHeap() {
+		write(w, ".Lerr_oom:")
+		write(w, `.ascii "out of memory"`)
 	}
 	if c.usesStrToFloat {
 		write(w, ".Lerr_float:")
