@@ -301,6 +301,15 @@ func TestEval(t *testing.T) {
 		{`byte("ABC", 2)`, nil, 67},
 		{`chr(65) == "A"`, nil, 1},
 		{`chr('あ') == "あ"`, nil, 1},
+		{`a = [10, 20, 30]; a[1]`, nil, 20},
+		{`a = [1, 2, 3]; a[1] = 99; a[1]`, nil, 99},
+		{`a = [1, 2, 3]; a[1] += 10; a[1]`, nil, 12},
+		{`a = []; push(a, 5); push(a, 6); len(a)`, nil, 2},
+		{`a = [1, 2]; pop(a)`, nil, 2},
+		{`a = array(5); len(a)`, nil, 5},
+		{`a = [[1, 2], [3, 4]]; a[1][0]`, nil, 3},
+		{`a = []; !a`, nil, 1},
+		{`a = [0]; !a`, nil, 0},
 	}
 
 	for _, tt := range tests {
@@ -757,6 +766,11 @@ func TestCompilePanic(t *testing.T) {
 		{`println(len(123))`, "invalid operand types"},
 		{`panic(123)`, "invalid operand types"},
 		{`println(arg("1"))`, "invalid operand types"},
+		{`a = [1, 2]; println(a[2])`, "index out of range"},
+		{`a = [1, 2]; println(a[-1])`, "index out of range"},
+		{`a = []; println(pop(a))`, "index out of range"},
+		{`a = [1]; println(a + 1)`, "invalid operand types"},
+		{`a = [1]; println(-a)`, "invalid operand types"},
 		{`println(1.5 & 1)`, "invalid operand types"},
 		{`println(1 | "a")`, "invalid operand types"},
 		{`x = 1.5; println(~x)`, "invalid operand types"},
@@ -923,6 +937,35 @@ println(greet("mame"))
 println(noop(), early())
 println(read_arg1(), narg())
 `, []string{"from_arg"}},
+		{"arrays_and_mutation", `
+func append_range(arr, n) {
+  for i = 0; i < n; i += 1 {
+    push(arr, i * i)
+  }
+}
+func sort(a) {
+  n = len(a)
+  for i = 0; i < n; i += 1 {
+    for j = 0; j < n - 1 - i; j += 1 {
+      if a[j] > a[j + 1] {
+        t = a[j]
+        a[j] = a[j + 1]
+        a[j + 1] = t
+      }
+    }
+  }
+}
+a = []
+append_range(a, 10)
+println(a, len(a), pop(a), len(a))
+b = [5, 1, 4, 2, 3]
+sort(b)
+b[0] += 100
+println(b)
+m = [[1, "two"], [3.5, array(2)]]
+m[1][1][0] = 42
+println(m)
+`, nil},
 	}
 
 	tmpDir := t.TempDir()
