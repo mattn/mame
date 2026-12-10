@@ -46,13 +46,22 @@ type WhileStmt struct {
 	Cond Expr
 	Body []Stmt
 }
+type ForStmt struct {
+	Init Stmt
+	Cond Expr
+	Post Stmt
+	Body []Stmt
+}
 type BreakStmt struct{}
+type ContinueStmt struct{}
 
-func (*AssignStmt) stmtNode() {}
-func (*ExprStmt) stmtNode()   {}
-func (*IfStmt) stmtNode()     {}
-func (*WhileStmt) stmtNode()  {}
-func (*BreakStmt) stmtNode()  {}
+func (*AssignStmt) stmtNode()   {}
+func (*ExprStmt) stmtNode()     {}
+func (*IfStmt) stmtNode()       {}
+func (*WhileStmt) stmtNode()    {}
+func (*ForStmt) stmtNode()      {}
+func (*BreakStmt) stmtNode()    {}
+func (*ContinueStmt) stmtNode() {}
 
 type Program struct{ Stmts []Stmt }
 
@@ -78,6 +87,46 @@ func (c *Compiler) Parse() *Program {
 	return prog
 }
 
+func compoundAssignOp(t TokenType) (TokenType, bool) {
+	switch t {
+	case TOK_PLUS_ASSIGN:
+		return TOK_PLUS, true
+	case TOK_MINUS_ASSIGN:
+		return TOK_MINUS, true
+	case TOK_MUL_ASSIGN:
+		return TOK_MUL, true
+	case TOK_DIV_ASSIGN:
+		return TOK_DIV, true
+	case TOK_MOD_ASSIGN:
+		return TOK_MOD, true
+	case TOK_SHL_ASSIGN:
+		return TOK_SHL, true
+	case TOK_SHR_ASSIGN:
+		return TOK_SHR, true
+	}
+	return 0, false
+}
+
+func (c *Compiler) parseSimpleStmt() Stmt {
+	if c.peek().Type == TOK_IDENT && c.tokenPos+1 < len(c.tokens) {
+		nextType := c.tokens[c.tokenPos+1].Type
+		if nextType == TOK_ASSIGN {
+			name := c.consume(TOK_IDENT).Name
+			c.consume(TOK_ASSIGN)
+			return &AssignStmt{Name: name, Value: c.parseExpr()}
+		}
+		if op, ok := compoundAssignOp(nextType); ok {
+			name := c.consume(TOK_IDENT).Name
+			c.consume(nextType)
+			return &AssignStmt{
+				Name:  name,
+				Value: &BinOp{Op: op, L: &VarRef{Name: name}, R: c.parseExpr()},
+			}
+		}
+	}
+	return &ExprStmt{X: c.parseExpr()}
+}
+
 func (c *Compiler) parseStmt() Stmt {
 	if c.peek().Type == TOK_IDENT && c.peek().Name == "if" {
 		return c.parseIf()
@@ -85,16 +134,18 @@ func (c *Compiler) parseStmt() Stmt {
 	if c.peek().Type == TOK_IDENT && c.peek().Name == "while" {
 		return c.parseWhile()
 	}
+	if c.peek().Type == TOK_IDENT && c.peek().Name == "for" {
+		return c.parseFor()
+	}
 	if c.peek().Type == TOK_IDENT && c.peek().Name == "break" {
 		c.consume(TOK_IDENT)
 		return &BreakStmt{}
 	}
-	if c.peek().Type == TOK_IDENT && c.tokenPos+1 < len(c.tokens) && c.tokens[c.tokenPos+1].Type == TOK_ASSIGN {
-		name := c.consume(TOK_IDENT).Name
-		c.consume(TOK_ASSIGN)
-		return &AssignStmt{Name: name, Value: c.parseExpr()}
+	if c.peek().Type == TOK_IDENT && c.peek().Name == "continue" {
+		c.consume(TOK_IDENT)
+		return &ContinueStmt{}
 	}
-	return &ExprStmt{X: c.parseExpr()}
+	return c.parseSimpleStmt()
 }
 
 func (c *Compiler) parseIf() *IfStmt {
@@ -126,6 +177,39 @@ func (c *Compiler) parseWhile() *WhileStmt {
 	return &WhileStmt{Cond: cond, Body: body}
 }
 
+func (c *Compiler) parseFor() *ForStmt {
+	c.consume(TOK_IDENT)
+	// Infinite loop: for { ... }
+	if c.peek().Type == TOK_LBRACE {
+		return &ForStmt{Body: c.parseBlock()}
+	}
+	var initStmt Stmt
+	if c.peek().Type != TOK_SEMI {
+		first := c.parseSimpleStmt()
+		// Condition-only loop: for cond { ... }
+		if c.peek().Type == TOK_LBRACE {
+			es, ok := first.(*ExprStmt)
+			if !ok {
+				panic("expected ';' after for init statement")
+			}
+			return &ForStmt{Cond: es.X, Body: c.parseBlock()}
+		}
+		initStmt = first
+	}
+	c.consume(TOK_SEMI)
+	var cond Expr
+	if c.peek().Type != TOK_SEMI {
+		cond = c.parseExpr()
+	}
+	c.consume(TOK_SEMI)
+	var post Stmt
+	if c.peek().Type != TOK_LBRACE {
+		post = c.parseSimpleStmt()
+	}
+	body := c.parseBlock()
+	return &ForStmt{Init: initStmt, Cond: cond, Post: post, Body: body}
+}
+
 func (c *Compiler) parseBlock() []Stmt {
 	c.consume(TOK_LBRACE)
 	var stmts []Stmt
@@ -143,6 +227,30 @@ func (c *Compiler) parseBlock() []Stmt {
 }
 
 func (c *Compiler) parseExpr() Expr {
+	return c.parseOr()
+}
+
+func (c *Compiler) parseOr() Expr {
+	left := c.parseAnd()
+	for c.peek().Type == TOK_OR {
+		op := c.consume(TOK_OR).Type
+		right := c.parseAnd()
+		left = &BinOp{Op: op, L: left, R: right}
+	}
+	return left
+}
+
+func (c *Compiler) parseAnd() Expr {
+	left := c.parseCmp()
+	for c.peek().Type == TOK_AND {
+		op := c.consume(TOK_AND).Type
+		right := c.parseCmp()
+		left = &BinOp{Op: op, L: left, R: right}
+	}
+	return left
+}
+
+func (c *Compiler) parseCmp() Expr {
 	left := c.parseShift()
 	for {
 		t := c.peek().Type
@@ -190,6 +298,10 @@ func (c *Compiler) parseUnary() Expr {
 	if c.peek().Type == TOK_PLUS {
 		c.consume(TOK_PLUS)
 		return c.parseUnary()
+	}
+	if c.peek().Type == TOK_NOT {
+		c.consume(TOK_NOT)
+		return &UnaryOp{Op: TOK_NOT, X: c.parseUnary()}
 	}
 	if c.peek().Type == TOK_MINUS {
 		c.consume(TOK_MINUS)

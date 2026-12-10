@@ -54,6 +54,16 @@ func TestLex(t *testing.T) {
 		{"a<<b", []TokenType{TOK_IDENT, TOK_SHL, TOK_IDENT, TOK_EOF}},
 		{"1 << 2", []TokenType{TOK_NUM, TOK_SHL, TOK_NUM, TOK_EOF}},
 		{"1<=2<<1", []TokenType{TOK_NUM, TOK_LE, TOK_NUM, TOK_SHL, TOK_NUM, TOK_EOF}},
+		{"a&&b||!c", []TokenType{TOK_IDENT, TOK_AND, TOK_IDENT, TOK_OR, TOK_NOT, TOK_IDENT, TOK_EOF}},
+		{"x+=1;x-=2;x*=3;x/=4;x%=5;x<<=1;x>>=1", []TokenType{
+			TOK_IDENT, TOK_PLUS_ASSIGN, TOK_NUM, TOK_SEMI,
+			TOK_IDENT, TOK_MINUS_ASSIGN, TOK_NUM, TOK_SEMI,
+			TOK_IDENT, TOK_MUL_ASSIGN, TOK_NUM, TOK_SEMI,
+			TOK_IDENT, TOK_DIV_ASSIGN, TOK_NUM, TOK_SEMI,
+			TOK_IDENT, TOK_MOD_ASSIGN, TOK_NUM, TOK_SEMI,
+			TOK_IDENT, TOK_SHL_ASSIGN, TOK_NUM, TOK_SEMI,
+			TOK_IDENT, TOK_SHR_ASSIGN, TOK_NUM, TOK_EOF,
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
@@ -207,6 +217,30 @@ func TestEval(t *testing.T) {
 		{"1<<64", nil, 0},
 		{"-8>>64", nil, -1},
 		{"8>>64", nil, 0},
+		{"1 && 1", nil, 1},
+		{"1 && 0", nil, 0},
+		{"0 && 1", nil, 0},
+		{"0 || 1", nil, 1},
+		{"0 || 0", nil, 0},
+		{"!0", nil, 1},
+		{"!5", nil, 0},
+		{"!!3", nil, 1},
+		{"!0.0", nil, 1},
+		{"!-0.0", nil, 1},
+		{"!1.5", nil, 0},
+		{`!""`, nil, 1},
+		{`!"a"`, nil, 0},
+		{"0 && (1/0)", nil, 0},
+		{"1 || (1/0)", nil, 1},
+		{"1 || 0 && 0", nil, 1},
+		{"x=10; x+=5; x-=3; x*=2; x/=4; x%=4; x", nil, 2},
+		{"x=1; x<<=4; x>>=2; x", nil, 4},
+		{"i=0; s=0; while i<5 { i+=1; if i==3 { continue }; s+=i }; s", nil, 12},
+		{"s=0; for i=1; i<=5; i+=1 { s+=i }; s", nil, 15},
+		{"s=0; for i=1; i<=6; i+=1 { if i%2==0 { continue }; s+=i }; s", nil, 9},
+		{"i=0; s=0; for ; i<4; i+=1 { s+=i }; s", nil, 6},
+		{"i=0; for i<5 { i+=1 }; i", nil, 5},
+		{"i=0; for { i+=1; if i==4 { break } }; i", nil, 4},
 	}
 
 	for _, tt := range tests {
@@ -356,6 +390,28 @@ func TestCompile(t *testing.T) {
 		{"println(1<<64)", nil, 0},
 		{"println(-8>>64)", nil, -1},
 		{"println(8>>64)", nil, 0},
+		{"println(1 && 1)", nil, 1},
+		{"println(1 && 0)", nil, 0},
+		{"println(0 || 1)", nil, 1},
+		{"println(0 || 0)", nil, 0},
+		{"println(!0)", nil, 1},
+		{"println(!5)", nil, 0},
+		{"println(!0.0)", nil, 1},
+		{"println(!-0.0)", nil, 1},
+		{"println(!1.5)", nil, 0},
+		{`println(!"")`, nil, 1},
+		{`println(!"a")`, nil, 0},
+		{"println(0 && (1/0))", nil, 0},
+		{"println(1 || (1/0))", nil, 1},
+		{"println(1 || 0 && 0)", nil, 1},
+		{"x=10; x+=5; x-=3; x*=2; x/=4; x%=4; println(x)", nil, 2},
+		{"x=1; x<<=4; x>>=2; println(x)", nil, 4},
+		{"i=0; s=0; while i<5 { i+=1; if i==3 { continue }; s+=i }; println(s)", nil, 12},
+		{"s=0; for i=1; i<=5; i+=1 { s+=i }; println(s)", nil, 15},
+		{"s=0; for i=1; i<=6; i+=1 { if i%2==0 { continue }; s+=i }; println(s)", nil, 9},
+		{"i=0; s=0; for ; i<4; i+=1 { s+=i }; println(s)", nil, 6},
+		{"i=0; for i<5 { i+=1 }; println(i)", nil, 5},
+		{"i=0; for { i+=1; if i==4 { break } }; println(i)", nil, 4},
 	}
 
 	tmpDir := t.TempDir()
@@ -536,6 +592,8 @@ func TestEvalPanic(t *testing.T) {
 		{`if 1==1 { panic("nope") } else { 0 }`, "nope"},
 		{"break", "break outside of loop"},
 		{"if 1==1 { break }", "break outside of loop"},
+		{"continue", "continue outside of loop"},
+		{"if 1==1 { continue }", "continue outside of loop"},
 		{`float("")`, "invalid syntax"},
 		{`float("abc")`, "invalid syntax"},
 		{`float("3abc")`, "invalid syntax"},
@@ -707,6 +765,7 @@ func TestEvalCompileMatch(t *testing.T) {
 		{"control_flow", `i = 0; s = 0; while i < 10 { i = i + 1; if i == 6 { break }; s = s + i }; println(s)`, nil},
 		{"types_and_conv", `a = str(42); b = str(-3.5); println(a); println(b); println(len(a)); println(int(a) + 1); println(float(b) * 2)`, nil},
 		{"args", `println(narg()); i = 1; while i <= narg() { print(arg(i)); print(":"); println(len(arg(i))); i = i + 1 }`, []string{"hello", "123", "ほげ"}},
+		{"logic_for_continue", `s = 0; for i = 0; i < 10; i += 1 { if i % 2 == 0 || i == 7 { continue }; if i > 0 && i < 9 { s += i } }; println(s); println(!0); println(!0.0); println(!"")`, nil},
 	}
 
 	tmpDir := t.TempDir()

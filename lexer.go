@@ -30,6 +30,16 @@ const (
 	TOK_GE
 	TOK_SHL
 	TOK_SHR
+	TOK_AND
+	TOK_OR
+	TOK_NOT
+	TOK_PLUS_ASSIGN
+	TOK_MINUS_ASSIGN
+	TOK_MUL_ASSIGN
+	TOK_DIV_ASSIGN
+	TOK_MOD_ASSIGN
+	TOK_SHL_ASSIGN
+	TOK_SHR_ASSIGN
 	TOK_SEMI
 	TOK_STRING
 	TOK_FNUM
@@ -86,26 +96,51 @@ func (c *Compiler) Lex() {
 			continue
 		}
 		if ch == '+' {
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
+				c.tokens = append(c.tokens, Token{Type: TOK_PLUS_ASSIGN})
+				c.pos += 2
+				continue
+			}
 			c.tokens = append(c.tokens, Token{Type: TOK_PLUS})
 			c.pos++
 			continue
 		}
 		if ch == '-' {
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
+				c.tokens = append(c.tokens, Token{Type: TOK_MINUS_ASSIGN})
+				c.pos += 2
+				continue
+			}
 			c.tokens = append(c.tokens, Token{Type: TOK_MINUS})
 			c.pos++
 			continue
 		}
 		if ch == '*' {
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
+				c.tokens = append(c.tokens, Token{Type: TOK_MUL_ASSIGN})
+				c.pos += 2
+				continue
+			}
 			c.tokens = append(c.tokens, Token{Type: TOK_MUL})
 			c.pos++
 			continue
 		}
 		if ch == '/' {
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
+				c.tokens = append(c.tokens, Token{Type: TOK_DIV_ASSIGN})
+				c.pos += 2
+				continue
+			}
 			c.tokens = append(c.tokens, Token{Type: TOK_DIV})
 			c.pos++
 			continue
 		}
 		if ch == '%' {
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
+				c.tokens = append(c.tokens, Token{Type: TOK_MOD_ASSIGN})
+				c.pos += 2
+				continue
+			}
 			c.tokens = append(c.tokens, Token{Type: TOK_MOD})
 			c.pos++
 			continue
@@ -140,8 +175,23 @@ func (c *Compiler) Lex() {
 			c.pos++
 			continue
 		}
-		if ch == '!' && c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-			c.tokens = append(c.tokens, Token{Type: TOK_NE})
+		if ch == '!' {
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
+				c.tokens = append(c.tokens, Token{Type: TOK_NE})
+				c.pos += 2
+				continue
+			}
+			c.tokens = append(c.tokens, Token{Type: TOK_NOT})
+			c.pos++
+			continue
+		}
+		if ch == '&' && c.pos+1 < len(c.input) && c.input[c.pos+1] == '&' {
+			c.tokens = append(c.tokens, Token{Type: TOK_AND})
+			c.pos += 2
+			continue
+		}
+		if ch == '|' && c.pos+1 < len(c.input) && c.input[c.pos+1] == '|' {
+			c.tokens = append(c.tokens, Token{Type: TOK_OR})
 			c.pos += 2
 			continue
 		}
@@ -152,6 +202,11 @@ func (c *Compiler) Lex() {
 				continue
 			}
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '<' {
+				if c.pos+2 < len(c.input) && c.input[c.pos+2] == '=' {
+					c.tokens = append(c.tokens, Token{Type: TOK_SHL_ASSIGN})
+					c.pos += 3
+					continue
+				}
 				c.tokens = append(c.tokens, Token{Type: TOK_SHL})
 				c.pos += 2
 				continue
@@ -167,6 +222,11 @@ func (c *Compiler) Lex() {
 				continue
 			}
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '>' {
+				if c.pos+2 < len(c.input) && c.input[c.pos+2] == '=' {
+					c.tokens = append(c.tokens, Token{Type: TOK_SHR_ASSIGN})
+					c.pos += 3
+					continue
+				}
 				c.tokens = append(c.tokens, Token{Type: TOK_SHR})
 				c.pos += 2
 				continue
