@@ -1187,3 +1187,76 @@ func TestReadlineAndFileIO(t *testing.T) {
 		}
 	})
 }
+
+func TestOptimizeCodegen(t *testing.T) {
+	t.Run("constant_folding", func(t *testing.T) {
+		c := NewCompiler(`println(2 + 3 * 4)`)
+		c.Lex()
+		var buf bytes.Buffer
+		if err := c.Compile(&buf); err != nil {
+			t.Fatal(err)
+		}
+		asm := buf.String()
+		if !strings.Contains(asm, "movq $14, %rax") {
+			t.Errorf("expected constant folding to 14, got:\n%s", asm)
+		}
+		if strings.Contains(asm, ".Lbin_promote_") {
+			t.Errorf("expected no runtime tag dispatch for constant expr")
+		}
+	})
+
+	t.Run("static_int_loop_elides_tag_dispatch", func(t *testing.T) {
+		c := NewCompiler(`s = 0; for i = 0; i < 10; i += 1 { s += i }; println(s)`)
+		c.Lex()
+		var buf bytes.Buffer
+		if err := c.Compile(&buf); err != nil {
+			t.Fatal(err)
+		}
+		asm := buf.String()
+		if strings.Contains(asm, ".Lbin_promote_") {
+			t.Errorf("expected tag dispatch elimination in pure int loop, got:\n%s", asm)
+		}
+	})
+
+	t.Run("dead_branch_eliminated", func(t *testing.T) {
+		c := NewCompiler(`if 0 { println("dead") } else { println("live") }`)
+		c.Lex()
+		var buf bytes.Buffer
+		if err := c.Compile(&buf); err != nil {
+			t.Fatal(err)
+		}
+		asm := buf.String()
+		if strings.Contains(asm, `"dead"`) {
+			t.Errorf("expected dead branch string to be eliminated")
+		}
+		if !strings.Contains(asm, `"live"`) {
+			t.Errorf("expected live branch string to remain")
+		}
+	})
+
+	t.Run("dynamic_var_keeps_soundness", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		// Variable conditionally reassigned to float or read before float assignment must still work.
+		src := `
+x = 1
+if narg() == 0 { x = 2.5 }
+println(x + 1)
+println(y + 1)
+y = 3.5
+println(y + 1)
+`
+		var evalOut bytes.Buffer
+		ec := NewCompiler(src)
+		ec.out = &evalOut
+		ec.Lex()
+		ec.Eval()
+
+		compOut, compErr, err := compileAndRun(t, tmpDir, src)
+		if err != nil {
+			t.Fatalf("compileAndRun: %v\nstderr=%s", err, compErr)
+		}
+		if evalOut.String() != compOut {
+			t.Errorf("mismatch:\neval:    %q\ncompile: %q", evalOut.String(), compOut)
+		}
+	})
+}

@@ -26,6 +26,8 @@ type Compiler struct {
 	callStack          []map[string]Value
 	curFunc            string
 	localOffsets       map[string]int
+	globalTypes        map[string]int
+	varTypes           map[string]int
 	args               []string
 	usesArg        bool
 	usesPrint      bool
@@ -960,10 +962,16 @@ func (c *Compiler) Compile(w io.Writer) (err error) {
 		}
 	}()
 	c.vars = map[string]bool{}
+	optProg := optimizeProgram(c.program)
+	savedProg := c.program
+	c.program = optProg
+	defer func() { c.program = savedProg }()
 	c.funcs = map[string]*FuncDecl{}
 	for _, fn := range c.program.Funcs {
 		c.funcs[fn.Name] = fn
 	}
+	c.globalTypes = inferScopeTypes(c.program.Stmts, nil)
+	c.varTypes = c.globalTypes
 	c.curFunc = ""
 	c.localOffsets = nil
 	c.strLits = nil
@@ -986,6 +994,7 @@ func (c *Compiler) Compile(w io.Writer) (err error) {
 	c.usesIOErr = false
 	c.usesArray = false
 	c.usesRand = false
+	c.usesPrint = false
 	c.usesPrintFloat = false
 
 	if runtime.GOOS == "windows" {

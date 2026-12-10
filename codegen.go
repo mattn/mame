@@ -177,6 +177,22 @@ func (c *Compiler) emitUserFuncs(w io.Writer) {
 		for i, name := range locals {
 			c.localOffsets[name] = -16 * (i + 1)
 		}
+		paramSet := map[string]bool{}
+		for _, p := range fn.Params {
+			paramSet[p] = true
+		}
+		localTypes := inferScopeTypes(fn.Body, paramSet)
+		mergedTypes := make(map[string]int, len(c.globalTypes)+len(localTypes))
+		for k, v := range c.globalTypes {
+			if _, isLocal := c.localOffsets[k]; !isLocal {
+				mergedTypes[k] = v
+			}
+		}
+		for k, v := range localTypes {
+			mergedTypes[k] = v
+		}
+		savedTypes := c.varTypes
+		c.varTypes = mergedTypes
 		savedEnd := c.loopEndLabels
 		savedCont := c.loopContinueLabels
 		c.loopEndLabels = nil
@@ -221,6 +237,7 @@ func (c *Compiler) emitUserFuncs(w io.Writer) {
 
 		c.loopEndLabels = savedEnd
 		c.loopContinueLabels = savedCont
+		c.varTypes = savedTypes
 		c.curFunc = ""
 		c.localOffsets = nil
 	}
@@ -251,6 +268,16 @@ func (c *Compiler) emitPopTruthy(w io.Writer) {
 	write(w, "  testq %rax, %rax")
 }
 
+func (c *Compiler) emitPopCond(w io.Writer, cond Expr) {
+	if inferExprType(cond, c.varTypes) == TagInt {
+		write(w, "  popq %rax", "Pop int condition")
+		write(w, "  addq $8, %rsp", "Discard INT tag")
+		write(w, "  testq %rax, %rax")
+		return
+	}
+	c.emitPopTruthy(w)
+}
+
 func (c *Compiler) emitWhile(w io.Writer, s *WhileStmt) {
 	id := c.labelCnt
 	c.labelCnt++
@@ -258,7 +285,7 @@ func (c *Compiler) emitWhile(w io.Writer, s *WhileStmt) {
 	endLabel := fmt.Sprintf(".Lwhile_end_%d", id)
 	write(w, topLabel+":")
 	c.emitExpr(w, s.Cond)
-	c.emitPopTruthy(w)
+	c.emitPopCond(w, s.Cond)
 	write(w, fmt.Sprintf("  jz %s", endLabel), "False -> exit loop")
 	c.loopContinueLabels = append(c.loopContinueLabels, topLabel)
 	c.loopEndLabels = append(c.loopEndLabels, endLabel)
@@ -283,7 +310,7 @@ func (c *Compiler) emitFor(w io.Writer, s *ForStmt) {
 	write(w, topLabel+":")
 	if s.Cond != nil {
 		c.emitExpr(w, s.Cond)
-		c.emitPopTruthy(w)
+		c.emitPopCond(w, s.Cond)
 		write(w, fmt.Sprintf("  jz %s", endLabel), "False -> exit loop")
 	}
 	c.loopContinueLabels = append(c.loopContinueLabels, postLabel)
@@ -305,7 +332,7 @@ func (c *Compiler) emitIf(w io.Writer, s *IfStmt) {
 	id := c.labelCnt
 	c.labelCnt++
 	c.emitExpr(w, s.Cond)
-	c.emitPopTruthy(w)
+	c.emitPopCond(w, s.Cond)
 	if len(s.Else) > 0 {
 		write(w, fmt.Sprintf("  jz .Lif_else_%d", id), "False -> else")
 		for _, t := range s.Then {
@@ -525,6 +552,57 @@ func (c *Compiler) emitBinOp(w io.Writer, e *BinOp) {
 	}
 	c.emitExpr(w, e.L)
 	c.emitExpr(w, e.R)
+
+	lt := inferExprType(e.L, c.varTypes)
+	rt := inferExprType(e.R, c.varTypes)
+	// Fast path: statically known INT op INT -> skip runtime tag dispatch.
+	if lt == TagInt && rt == TagInt {
+		if e.Op == TOK_DIV || e.Op == TOK_MOD || e.Op == TOK_SHL || e.Op == TOK_SHR {
+			c.usesPanic = true
+		}
+		write(w, "  popq %rax", "R payload (static INT)")
+		write(w, "  addq $8, %rsp")
+		write(w, "  popq %rbx", "L payload (static INT)")
+		write(w, "  addq $8, %rsp")
+		c.emitBinOpInt(w, e.Op)
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq %rax")
+		return
+	}
+	// Fast path: statically known numeric with at least one FLOAT.
+	if (lt == TagFloat || rt == TagFloat) &&
+		(lt == TagInt || lt == TagFloat) &&
+		(rt == TagInt || rt == TagFloat) &&
+		e.Op != TOK_MOD && e.Op != TOK_SHL && e.Op != TOK_SHR &&
+		e.Op != TOK_BITAND && e.Op != TOK_BITOR && e.Op != TOK_BITXOR {
+		isComparison := e.Op == TOK_EQ || e.Op == TOK_NE || e.Op == TOK_LT || e.Op == TOK_LE || e.Op == TOK_GT || e.Op == TOK_GE
+		write(w, "  popq %rax", "R payload (static num)")
+		write(w, "  addq $8, %rsp")
+		write(w, "  popq %rbx", "L payload (static num)")
+		write(w, "  addq $8, %rsp")
+		if rt == TagInt {
+			write(w, "  cvtsi2sd %rax, %xmm1")
+		} else {
+			write(w, "  movq %rax, %xmm1")
+		}
+		if lt == TagInt {
+			write(w, "  cvtsi2sd %rbx, %xmm0")
+		} else {
+			write(w, "  movq %rbx, %xmm0")
+		}
+		if isComparison {
+			c.emitFloatCmp(w, e.Op)
+			write(w, "  pushq $0", "Tag = INT")
+			write(w, "  pushq %rax")
+		} else {
+			c.emitFloatArith(w, e.Op)
+			write(w, "  movq %xmm0, %rax")
+			write(w, "  pushq $2", "Tag = FLOAT")
+			write(w, "  pushq %rax")
+		}
+		return
+	}
+
 	c.emitBinOpFromStack(w, e.Op)
 }
 
