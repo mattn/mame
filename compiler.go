@@ -46,8 +46,8 @@ func (c *Compiler) evalOut() io.Writer {
 	return os.Stdout
 }
 
-type breakSignal struct{}
-type continueSignal struct{}
+type breakSignal struct{ line, col int }
+type continueSignal struct{ line, col int }
 
 func (c *Compiler) usesHeap() bool {
 	return c.usesArg || c.usesIntToStr || c.usesFloatToStr
@@ -65,27 +65,44 @@ func NewCompiler(input string) *Compiler {
 }
 
 func (c *Compiler) Eval(args ...string) int {
+	val, err := c.EvalErr(args...)
+	if err != nil {
+		panic(err.Error())
+	}
+	return val
+}
+
+func (c *Compiler) EvalErr(args ...string) (ret int, err error) {
 	if c.program == nil {
-		c.Parse()
+		if _, err := c.ParseErr(); err != nil {
+			return 0, err
+		}
 	}
 	c.varValues = map[string]Value{}
 	c.args = args
 	var result Value
 	defer func() {
 		if r := recover(); r != nil {
-			if _, ok := r.(breakSignal); ok {
-				panic("break outside of loop")
+			switch v := r.(type) {
+			case breakSignal:
+				err = &CompileError{Line: v.line, Col: v.col, Message: "break outside of loop"}
+			case continueSignal:
+				err = &CompileError{Line: v.line, Col: v.col, Message: "continue outside of loop"}
+			case *CompileError:
+				err = v
+			case string:
+				err = &CompileError{Message: v}
+			case error:
+				err = v
+			default:
+				panic(r)
 			}
-			if _, ok := r.(continueSignal); ok {
-				panic("continue outside of loop")
-			}
-			panic(r)
 		}
 	}()
 	for _, stmt := range c.program.Stmts {
 		result = c.evalStmt(stmt)
 	}
-	return result.I
+	return result.I, nil
 }
 
 func (c *Compiler) evalStmt(s Stmt) Value {
@@ -167,9 +184,9 @@ func (c *Compiler) evalStmt(s Stmt) Value {
 		}()
 		return result
 	case *BreakStmt:
-		panic(breakSignal{})
+		panic(breakSignal{line: s.Line, col: s.Col})
 	case *ContinueStmt:
-		panic(continueSignal{})
+		panic(continueSignal{line: s.Line, col: s.Col})
 	}
 	panic("unknown stmt")
 }
@@ -302,7 +319,7 @@ func (c *Compiler) evalExpr(e Expr) Value {
 			}
 			return intVal(int(binary.LittleEndian.Uint64(b[:]) >> 1))
 		}
-		panic(fmt.Sprintf("unknown function: %s", e.Name))
+		c.errorAt(e.Line, e.Col, "unknown function: %s", e.Name)
 	case *StrLit:
 		return strVal(e.Value)
 	case *UnaryOp:
@@ -518,10 +535,26 @@ func atofMame(s string) (float64, bool) {
 	return result, true
 }
 
-func (c *Compiler) Compile(w io.Writer) error {
+func (c *Compiler) Compile(w io.Writer) (err error) {
 	if c.program == nil {
-		c.Parse()
+		if _, err := c.ParseErr(); err != nil {
+			return err
+		}
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			switch v := r.(type) {
+			case *CompileError:
+				err = v
+			case string:
+				err = &CompileError{Message: v}
+			case error:
+				err = v
+			default:
+				panic(r)
+			}
+		}
+	}()
 	c.vars = map[string]bool{}
 	c.strLits = nil
 	c.labelCnt = 0

@@ -89,13 +89,13 @@ func (c *Compiler) emitStmt(w io.Writer, s Stmt) {
 		c.emitFor(w, s)
 	case *BreakStmt:
 		if len(c.loopEndLabels) == 0 {
-			panic("break outside of loop")
+			c.errorAt(s.Line, s.Col, "break outside of loop")
 		}
 		lbl := c.loopEndLabels[len(c.loopEndLabels)-1]
 		write(w, fmt.Sprintf("  jmp %s", lbl), "break")
 	case *ContinueStmt:
 		if len(c.loopContinueLabels) == 0 {
-			panic("continue outside of loop")
+			c.errorAt(s.Line, s.Col, "continue outside of loop")
 		}
 		lbl := c.loopContinueLabels[len(c.loopContinueLabels)-1]
 		write(w, fmt.Sprintf("  jmp %s", lbl), "continue")
@@ -667,7 +667,7 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		}
 		c.emitDynamicPrint(w, e.Args[0], e.Name == "println")
 	default:
-		panic(fmt.Sprintf("unknown function: %s", e.Name))
+		c.errorAt(e.Line, e.Col, "unknown function: %s", e.Name)
 	}
 }
 

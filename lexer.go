@@ -59,6 +59,55 @@ type Token struct {
 	Value int
 	Float float64
 	Name  string
+	Line  int
+	Col   int
+}
+
+type CompileError struct {
+	Line    int
+	Col     int
+	Message string
+}
+
+func (e *CompileError) Error() string {
+	if e.Line > 0 {
+		return fmt.Sprintf("%d:%d: %s", e.Line, e.Col, e.Message)
+	}
+	return e.Message
+}
+
+func (c *Compiler) lineCol(pos int) (int, int) {
+	line, col := 1, 1
+	if pos > len(c.input) {
+		pos = len(c.input)
+	}
+	for i := 0; i < pos; i++ {
+		if c.input[i] == '\n' {
+			line++
+			col = 1
+		} else {
+			col++
+		}
+	}
+	return line, col
+}
+
+func (c *Compiler) errorAt(line, col int, format string, args ...any) {
+	panic(&CompileError{
+		Line:    line,
+		Col:     col,
+		Message: fmt.Sprintf(format, args...),
+	})
+}
+
+func (c *Compiler) lexError(pos int, format string, args ...any) {
+	line, col := c.lineCol(pos)
+	c.errorAt(line, col, format, args...)
+}
+
+func (c *Compiler) addToken(startPos int, tok Token) {
+	tok.Line, tok.Col = c.lineCol(startPos)
+	c.tokens = append(c.tokens, tok)
 }
 
 func isIdentStart(r rune) bool {
@@ -70,13 +119,29 @@ func isIdentCont(r rune) bool {
 }
 
 func (c *Compiler) Lex() {
+	if err := c.LexErr(); err != nil {
+		panic(err.Error())
+	}
+}
+
+func (c *Compiler) LexErr() (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if ce, ok := r.(*CompileError); ok {
+				err = ce
+				return
+			}
+			panic(r)
+		}
+	}()
 	c.tokens = make([]Token, 0)
 	c.pos = 0
 
 	for c.pos < len(c.input) {
+		start := c.pos
 		ch := c.input[c.pos]
 		if ch == '\n' {
-			c.tokens = append(c.tokens, Token{Type: TOK_SEMI})
+			c.addToken(start, Token{Type: TOK_SEMI})
 			c.pos++
 			continue
 		}
@@ -91,7 +156,7 @@ func (c *Compiler) Lex() {
 			continue
 		}
 		if unicode.IsDigit(rune(ch)) {
-			c.tokens = append(c.tokens, c.lexNumber())
+			c.addToken(start, c.lexNumber())
 			continue
 		}
 		if isIdentStart(rune(ch)) {
@@ -100,191 +165,191 @@ func (c *Compiler) Lex() {
 				name.WriteByte(c.input[c.pos])
 				c.pos++
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_IDENT, Name: name.String()})
+			c.addToken(start, Token{Type: TOK_IDENT, Name: name.String()})
 			continue
 		}
 		if ch == '+' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_PLUS_ASSIGN})
+				c.addToken(start, Token{Type: TOK_PLUS_ASSIGN})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_PLUS})
+			c.addToken(start, Token{Type: TOK_PLUS})
 			c.pos++
 			continue
 		}
 		if ch == '-' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_MINUS_ASSIGN})
+				c.addToken(start, Token{Type: TOK_MINUS_ASSIGN})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_MINUS})
+			c.addToken(start, Token{Type: TOK_MINUS})
 			c.pos++
 			continue
 		}
 		if ch == '*' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_MUL_ASSIGN})
+				c.addToken(start, Token{Type: TOK_MUL_ASSIGN})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_MUL})
+			c.addToken(start, Token{Type: TOK_MUL})
 			c.pos++
 			continue
 		}
 		if ch == '/' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_DIV_ASSIGN})
+				c.addToken(start, Token{Type: TOK_DIV_ASSIGN})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_DIV})
+			c.addToken(start, Token{Type: TOK_DIV})
 			c.pos++
 			continue
 		}
 		if ch == '%' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_MOD_ASSIGN})
+				c.addToken(start, Token{Type: TOK_MOD_ASSIGN})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_MOD})
+			c.addToken(start, Token{Type: TOK_MOD})
 			c.pos++
 			continue
 		}
 		if ch == '(' {
-			c.tokens = append(c.tokens, Token{Type: TOK_LPAREN})
+			c.addToken(start, Token{Type: TOK_LPAREN})
 			c.pos++
 			continue
 		}
 		if ch == ')' {
-			c.tokens = append(c.tokens, Token{Type: TOK_RPAREN})
+			c.addToken(start, Token{Type: TOK_RPAREN})
 			c.pos++
 			continue
 		}
 		if ch == '{' {
-			c.tokens = append(c.tokens, Token{Type: TOK_LBRACE})
+			c.addToken(start, Token{Type: TOK_LBRACE})
 			c.pos++
 			continue
 		}
 		if ch == '}' {
-			c.tokens = append(c.tokens, Token{Type: TOK_RBRACE})
+			c.addToken(start, Token{Type: TOK_RBRACE})
 			c.pos++
 			continue
 		}
 		if ch == '=' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_EQ})
+				c.addToken(start, Token{Type: TOK_EQ})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_ASSIGN})
+			c.addToken(start, Token{Type: TOK_ASSIGN})
 			c.pos++
 			continue
 		}
 		if ch == '!' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_NE})
+				c.addToken(start, Token{Type: TOK_NE})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_NOT})
+			c.addToken(start, Token{Type: TOK_NOT})
 			c.pos++
 			continue
 		}
 		if ch == '&' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '&' {
-				c.tokens = append(c.tokens, Token{Type: TOK_AND})
+				c.addToken(start, Token{Type: TOK_AND})
 				c.pos += 2
 				continue
 			}
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_BITAND_ASSIGN})
+				c.addToken(start, Token{Type: TOK_BITAND_ASSIGN})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_BITAND})
+			c.addToken(start, Token{Type: TOK_BITAND})
 			c.pos++
 			continue
 		}
 		if ch == '|' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '|' {
-				c.tokens = append(c.tokens, Token{Type: TOK_OR})
+				c.addToken(start, Token{Type: TOK_OR})
 				c.pos += 2
 				continue
 			}
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_BITOR_ASSIGN})
+				c.addToken(start, Token{Type: TOK_BITOR_ASSIGN})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_BITOR})
+			c.addToken(start, Token{Type: TOK_BITOR})
 			c.pos++
 			continue
 		}
 		if ch == '^' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_BITXOR_ASSIGN})
+				c.addToken(start, Token{Type: TOK_BITXOR_ASSIGN})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_BITXOR})
+			c.addToken(start, Token{Type: TOK_BITXOR})
 			c.pos++
 			continue
 		}
 		if ch == '~' {
-			c.tokens = append(c.tokens, Token{Type: TOK_BITNOT})
+			c.addToken(start, Token{Type: TOK_BITNOT})
 			c.pos++
 			continue
 		}
 		if ch == '<' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_LE})
+				c.addToken(start, Token{Type: TOK_LE})
 				c.pos += 2
 				continue
 			}
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '<' {
 				if c.pos+2 < len(c.input) && c.input[c.pos+2] == '=' {
-					c.tokens = append(c.tokens, Token{Type: TOK_SHL_ASSIGN})
+					c.addToken(start, Token{Type: TOK_SHL_ASSIGN})
 					c.pos += 3
 					continue
 				}
-				c.tokens = append(c.tokens, Token{Type: TOK_SHL})
+				c.addToken(start, Token{Type: TOK_SHL})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_LT})
+			c.addToken(start, Token{Type: TOK_LT})
 			c.pos++
 			continue
 		}
 		if ch == '>' {
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
-				c.tokens = append(c.tokens, Token{Type: TOK_GE})
+				c.addToken(start, Token{Type: TOK_GE})
 				c.pos += 2
 				continue
 			}
 			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '>' {
 				if c.pos+2 < len(c.input) && c.input[c.pos+2] == '=' {
-					c.tokens = append(c.tokens, Token{Type: TOK_SHR_ASSIGN})
+					c.addToken(start, Token{Type: TOK_SHR_ASSIGN})
 					c.pos += 3
 					continue
 				}
-				c.tokens = append(c.tokens, Token{Type: TOK_SHR})
+				c.addToken(start, Token{Type: TOK_SHR})
 				c.pos += 2
 				continue
 			}
-			c.tokens = append(c.tokens, Token{Type: TOK_GT})
+			c.addToken(start, Token{Type: TOK_GT})
 			c.pos++
 			continue
 		}
 		if ch == ';' {
-			c.tokens = append(c.tokens, Token{Type: TOK_SEMI})
+			c.addToken(start, Token{Type: TOK_SEMI})
 			c.pos++
 			continue
 		}
 		if ch == '\'' {
-			c.tokens = append(c.tokens, c.lexChar())
+			c.addToken(start, c.lexChar())
 			continue
 		}
 		if ch == '"' {
@@ -302,7 +367,7 @@ func (c *Compiler) Lex() {
 					case '"':
 						sb.WriteByte('"')
 					default:
-						panic(fmt.Sprintf("unknown escape: \\%c", c.input[c.pos+1]))
+						c.lexError(c.pos, "unknown escape: \\%c", c.input[c.pos+1])
 					}
 					c.pos += 2
 					continue
@@ -311,27 +376,30 @@ func (c *Compiler) Lex() {
 				c.pos++
 			}
 			if c.pos >= len(c.input) {
-				panic("unterminated string")
+				c.lexError(start, "unterminated string")
 			}
 			c.pos++
-			c.tokens = append(c.tokens, Token{Type: TOK_STRING, Name: sb.String()})
+			c.addToken(start, Token{Type: TOK_STRING, Name: sb.String()})
 			continue
 		}
-		panic(fmt.Sprintf("unknown char: %c", ch))
+		c.lexError(start, "unknown char: %c", ch)
 	}
-	c.tokens = append(c.tokens, Token{Type: TOK_EOF})
+	c.addToken(len(c.input), Token{Type: TOK_EOF})
+	return nil
 }
 
 func (c *Compiler) lexChar() Token {
+	start := c.pos
 	c.pos++ // skip opening '\''
 	if c.pos >= len(c.input) {
-		panic("unterminated char literal")
+		c.lexError(start, "unterminated char literal")
 	}
 	var val int
 	if c.input[c.pos] == '\\' {
+		escPos := c.pos
 		c.pos++
 		if c.pos >= len(c.input) {
-			panic("unterminated char literal")
+			c.lexError(start, "unterminated char literal")
 		}
 		switch c.input[c.pos] {
 		case 'n':
@@ -347,7 +415,7 @@ func (c *Compiler) lexChar() Token {
 		case '\'':
 			val = '\''
 		default:
-			panic(fmt.Sprintf("unknown char escape: \\%c", c.input[c.pos]))
+			c.lexError(escPos, "unknown char escape: \\%c", c.input[c.pos])
 		}
 		c.pos++
 	} else {
@@ -356,7 +424,7 @@ func (c *Compiler) lexChar() Token {
 		c.pos += size
 	}
 	if c.pos >= len(c.input) || c.input[c.pos] != '\'' {
-		panic("unterminated char literal")
+		c.lexError(start, "unterminated char literal")
 	}
 	c.pos++ // skip closing '\''
 	return Token{Type: TOK_NUM, Value: val}
@@ -379,6 +447,7 @@ func hexDigit(ch byte) (int, bool) {
 // mantissa and divided once by 10^n so the result is single-rounded (matches
 // strconv.ParseFloat for inputs that fit in int64).
 func (c *Compiler) lexNumber() Token {
+	start := c.pos
 	if c.input[c.pos] == '0' && c.pos+1 < len(c.input) {
 		next := c.input[c.pos+1]
 		if next == 'x' || next == 'X' {
@@ -399,7 +468,7 @@ func (c *Compiler) lexNumber() Token {
 				c.pos++
 			}
 			if digits == 0 {
-				panic("invalid hex literal")
+				c.lexError(start, "invalid hex literal")
 			}
 			return Token{Type: TOK_NUM, Value: value}
 		}
@@ -420,7 +489,7 @@ func (c *Compiler) lexNumber() Token {
 				c.pos++
 			}
 			if digits == 0 {
-				panic("invalid binary literal")
+				c.lexError(start, "invalid binary literal")
 			}
 			return Token{Type: TOK_NUM, Value: value}
 		}
@@ -441,7 +510,7 @@ func (c *Compiler) lexNumber() Token {
 				c.pos++
 			}
 			if digits == 0 {
-				panic("invalid octal literal")
+				c.lexError(start, "invalid octal literal")
 			}
 			return Token{Type: TOK_NUM, Value: value}
 		}
@@ -471,16 +540,18 @@ func (c *Compiler) lexNumber() Token {
 
 func (c *Compiler) peek() Token {
 	if c.tokenPos >= len(c.tokens) {
-		return Token{Type: TOK_EOF}
+		line, col := c.lineCol(len(c.input))
+		return Token{Type: TOK_EOF, Line: line, Col: col}
 	}
 	return c.tokens[c.tokenPos]
 }
 
 func (c *Compiler) consume(typ TokenType) Token {
-	if c.peek().Type == typ {
-		tok := c.tokens[c.tokenPos]
+	tok := c.peek()
+	if tok.Type == typ {
 		c.tokenPos++
 		return tok
 	}
-	panic(fmt.Sprintf("expected %s, got %s", typ, c.peek().Type))
+	c.errorAt(tok.Line, tok.Col, "expected %s, got %s", typ, tok.Type)
+	return Token{}
 }

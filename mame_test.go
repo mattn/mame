@@ -860,3 +860,65 @@ func TestEvalCompileMatch(t *testing.T) {
 		})
 	}
 }
+
+func TestErrorLineCol(t *testing.T) {
+	t.Run("lex_errors", func(t *testing.T) {
+		tests := []struct {
+			src  string
+			want string
+		}{
+			{"x = 1\ny = @", "2:5: unknown char: @"},
+			{"x = 1\n\"unterminated", "2:1: unterminated string"},
+			{"a = 1\n  0x", "2:3: invalid hex literal"},
+			{"'ab'", "1:1: unterminated char literal"},
+		}
+		for _, tt := range tests {
+			c := NewCompiler(tt.src)
+			err := c.LexErr()
+			if err == nil {
+				t.Fatalf("LexErr(%q) = nil, want %q", tt.src, tt.want)
+			}
+			if err.Error() != tt.want {
+				t.Errorf("LexErr(%q) = %q, want %q", tt.src, err.Error(), tt.want)
+			}
+		}
+	})
+
+	t.Run("parse_and_compile_errors", func(t *testing.T) {
+		tests := []struct {
+			src  string
+			want string
+		}{
+			{"x = (1 + 2\ny = 3", "1:11: expected TOK_RPAREN, got TOK_SEMI"},
+			{"x = 1\n  break", "2:3: break outside of loop"},
+			{"x = 1\n  continue", "2:3: continue outside of loop"},
+			{"x = 1\n  foo(1)", "2:3: unknown function: foo"},
+		}
+		for _, tt := range tests {
+			c := NewCompiler(tt.src)
+			if err := c.LexErr(); err != nil {
+				t.Fatalf("LexErr(%q) unexpected: %v", tt.src, err)
+			}
+			var buf bytes.Buffer
+			err := c.Compile(&buf)
+			if err == nil {
+				t.Fatalf("Compile(%q) = nil, want %q", tt.src, tt.want)
+			}
+			if err.Error() != tt.want {
+				t.Errorf("Compile(%q) = %q, want %q", tt.src, err.Error(), tt.want)
+			}
+
+			c2 := NewCompiler(tt.src)
+			if err := c2.LexErr(); err != nil {
+				t.Fatalf("LexErr(%q) unexpected: %v", tt.src, err)
+			}
+			_, err = c2.EvalErr()
+			if err == nil {
+				t.Fatalf("EvalErr(%q) = nil, want %q", tt.src, tt.want)
+			}
+			if err.Error() != tt.want {
+				t.Errorf("EvalErr(%q) = %q, want %q", tt.src, err.Error(), tt.want)
+			}
+		}
+	})
+}
