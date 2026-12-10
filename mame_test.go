@@ -55,6 +55,8 @@ func TestLex(t *testing.T) {
 		{"1 << 2", []TokenType{TOK_NUM, TOK_SHL, TOK_NUM, TOK_EOF}},
 		{"1<=2<<1", []TokenType{TOK_NUM, TOK_LE, TOK_NUM, TOK_SHL, TOK_NUM, TOK_EOF}},
 		{"a&&b||!c", []TokenType{TOK_IDENT, TOK_AND, TOK_IDENT, TOK_OR, TOK_NOT, TOK_IDENT, TOK_EOF}},
+		{"a&b|c^~d", []TokenType{TOK_IDENT, TOK_BITAND, TOK_IDENT, TOK_BITOR, TOK_IDENT, TOK_BITXOR, TOK_BITNOT, TOK_IDENT, TOK_EOF}},
+		{"0xff+0b1010+0o77+'A'", []TokenType{TOK_NUM, TOK_PLUS, TOK_NUM, TOK_PLUS, TOK_NUM, TOK_PLUS, TOK_NUM, TOK_EOF}},
 		{"x+=1;x-=2;x*=3;x/=4;x%=5;x<<=1;x>>=1", []TokenType{
 			TOK_IDENT, TOK_PLUS_ASSIGN, TOK_NUM, TOK_SEMI,
 			TOK_IDENT, TOK_MINUS_ASSIGN, TOK_NUM, TOK_SEMI,
@@ -241,6 +243,23 @@ func TestEval(t *testing.T) {
 		{"i=0; s=0; for ; i<4; i+=1 { s+=i }; s", nil, 6},
 		{"i=0; for i<5 { i+=1 }; i", nil, 5},
 		{"i=0; for { i+=1; if i==4 { break } }; i", nil, 4},
+		{"0xff", nil, 255},
+		{"0x1A_2b", nil, 0x1a2b},
+		{"0b1010_0101", nil, 165},
+		{"0o755", nil, 493},
+		{"1_000_000", nil, 1000000},
+		{"'A'", nil, 65},
+		{`'\n'`, nil, 10},
+		{`'\t'`, nil, 9},
+		{`'\''`, nil, 39},
+		{"0xff & 0x0f", nil, 15},
+		{"0x0f | 0xf0", nil, 255},
+		{"0xff ^ 0x0f", nil, 240},
+		{"~0", nil, -1},
+		{"x=5; ~x", nil, -6},
+		{"1 << 3 | 1 << 1", nil, 10},
+		{"0xff & 0x0f == 15", nil, 1},
+		{"x=0x0f; x|=0xf0; x&=0x3c; x^=0x0c; x", nil, 0x30},
 	}
 
 	for _, tt := range tests {
@@ -412,6 +431,18 @@ func TestCompile(t *testing.T) {
 		{"i=0; s=0; for ; i<4; i+=1 { s+=i }; println(s)", nil, 6},
 		{"i=0; for i<5 { i+=1 }; println(i)", nil, 5},
 		{"i=0; for { i+=1; if i==4 { break } }; println(i)", nil, 4},
+		{"println(0xff)", nil, 255},
+		{"println(0b1010_0101)", nil, 165},
+		{"println(0o755)", nil, 493},
+		{"println('A')", nil, 65},
+		{`println('\n')`, nil, 10},
+		{"println(0xff & 0x0f)", nil, 15},
+		{"println(0x0f | 0xf0)", nil, 255},
+		{"println(0xff ^ 0x0f)", nil, 240},
+		{"println(~0)", nil, -1},
+		{"x=5; println(~x)", nil, -6},
+		{"println(1 << 3 | 1 << 1)", nil, 10},
+		{"x=0x0f; x|=0xf0; x&=0x3c; x^=0x0c; println(x)", nil, 0x30},
 	}
 
 	tmpDir := t.TempDir()
@@ -613,6 +644,9 @@ func TestEvalPanic(t *testing.T) {
 		{`len(123)`, "len() expects a string"},
 		{`panic(123)`, "panic() expects a string"},
 		{`arg("1")`, "invalid operand types"},
+		{`1.5 & 1`, "invalid operand types"},
+		{`1 | "a"`, "invalid operand types"},
+		{`x = 1.5; ~x`, "invalid operand types"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.expr, func(t *testing.T) {
@@ -657,6 +691,9 @@ func TestCompilePanic(t *testing.T) {
 		{`println(len(123))`, "invalid operand types"},
 		{`panic(123)`, "invalid operand types"},
 		{`println(arg("1"))`, "invalid operand types"},
+		{`println(1.5 & 1)`, "invalid operand types"},
+		{`println(1 | "a")`, "invalid operand types"},
+		{`x = 1.5; println(~x)`, "invalid operand types"},
 	}
 	tmpDir := t.TempDir()
 	for _, tt := range tests {
@@ -766,6 +803,7 @@ func TestEvalCompileMatch(t *testing.T) {
 		{"types_and_conv", `a = str(42); b = str(-3.5); println(a); println(b); println(len(a)); println(int(a) + 1); println(float(b) * 2)`, nil},
 		{"args", `println(narg()); i = 1; while i <= narg() { print(arg(i)); print(":"); println(len(arg(i))); i = i + 1 }`, []string{"hello", "123", "ほげ"}},
 		{"logic_for_continue", `s = 0; for i = 0; i < 10; i += 1 { if i % 2 == 0 || i == 7 { continue }; if i > 0 && i < 9 { s += i } }; println(s); println(!0); println(!0.0); println(!"")`, nil},
+		{"bitwise_literals", `a = 0b1100_1010; b = 0x0f; println(a & b); println(a | b); println(a ^ b); println(~a); println('Z' - 'A' + 1)`, nil},
 	}
 
 	tmpDir := t.TempDir()

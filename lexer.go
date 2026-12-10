@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 //go:generate stringer -type=TokenType
@@ -30,6 +31,10 @@ const (
 	TOK_GE
 	TOK_SHL
 	TOK_SHR
+	TOK_BITAND
+	TOK_BITOR
+	TOK_BITXOR
+	TOK_BITNOT
 	TOK_AND
 	TOK_OR
 	TOK_NOT
@@ -40,6 +45,9 @@ const (
 	TOK_MOD_ASSIGN
 	TOK_SHL_ASSIGN
 	TOK_SHR_ASSIGN
+	TOK_BITAND_ASSIGN
+	TOK_BITOR_ASSIGN
+	TOK_BITXOR_ASSIGN
 	TOK_SEMI
 	TOK_STRING
 	TOK_FNUM
@@ -185,14 +193,49 @@ func (c *Compiler) Lex() {
 			c.pos++
 			continue
 		}
-		if ch == '&' && c.pos+1 < len(c.input) && c.input[c.pos+1] == '&' {
-			c.tokens = append(c.tokens, Token{Type: TOK_AND})
-			c.pos += 2
+		if ch == '&' {
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '&' {
+				c.tokens = append(c.tokens, Token{Type: TOK_AND})
+				c.pos += 2
+				continue
+			}
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
+				c.tokens = append(c.tokens, Token{Type: TOK_BITAND_ASSIGN})
+				c.pos += 2
+				continue
+			}
+			c.tokens = append(c.tokens, Token{Type: TOK_BITAND})
+			c.pos++
 			continue
 		}
-		if ch == '|' && c.pos+1 < len(c.input) && c.input[c.pos+1] == '|' {
-			c.tokens = append(c.tokens, Token{Type: TOK_OR})
-			c.pos += 2
+		if ch == '|' {
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '|' {
+				c.tokens = append(c.tokens, Token{Type: TOK_OR})
+				c.pos += 2
+				continue
+			}
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
+				c.tokens = append(c.tokens, Token{Type: TOK_BITOR_ASSIGN})
+				c.pos += 2
+				continue
+			}
+			c.tokens = append(c.tokens, Token{Type: TOK_BITOR})
+			c.pos++
+			continue
+		}
+		if ch == '^' {
+			if c.pos+1 < len(c.input) && c.input[c.pos+1] == '=' {
+				c.tokens = append(c.tokens, Token{Type: TOK_BITXOR_ASSIGN})
+				c.pos += 2
+				continue
+			}
+			c.tokens = append(c.tokens, Token{Type: TOK_BITXOR})
+			c.pos++
+			continue
+		}
+		if ch == '~' {
+			c.tokens = append(c.tokens, Token{Type: TOK_BITNOT})
+			c.pos++
 			continue
 		}
 		if ch == '<' {
@@ -240,6 +283,10 @@ func (c *Compiler) Lex() {
 			c.pos++
 			continue
 		}
+		if ch == '\'' {
+			c.tokens = append(c.tokens, c.lexChar())
+			continue
+		}
 		if ch == '"' {
 			c.pos++
 			var sb strings.Builder
@@ -275,13 +322,136 @@ func (c *Compiler) Lex() {
 	c.tokens = append(c.tokens, Token{Type: TOK_EOF})
 }
 
-// lexNumber reads digits and, if followed by `.<digits>`, a fractional part.
+func (c *Compiler) lexChar() Token {
+	c.pos++ // skip opening '\''
+	if c.pos >= len(c.input) {
+		panic("unterminated char literal")
+	}
+	var val int
+	if c.input[c.pos] == '\\' {
+		c.pos++
+		if c.pos >= len(c.input) {
+			panic("unterminated char literal")
+		}
+		switch c.input[c.pos] {
+		case 'n':
+			val = '\n'
+		case 't':
+			val = '\t'
+		case 'r':
+			val = '\r'
+		case '0':
+			val = 0
+		case '\\':
+			val = '\\'
+		case '\'':
+			val = '\''
+		default:
+			panic(fmt.Sprintf("unknown char escape: \\%c", c.input[c.pos]))
+		}
+		c.pos++
+	} else {
+		r, size := utf8.DecodeRuneInString(c.input[c.pos:])
+		val = int(r)
+		c.pos += size
+	}
+	if c.pos >= len(c.input) || c.input[c.pos] != '\'' {
+		panic("unterminated char literal")
+	}
+	c.pos++ // skip closing '\''
+	return Token{Type: TOK_NUM, Value: val}
+}
+
+func hexDigit(ch byte) (int, bool) {
+	switch {
+	case ch >= '0' && ch <= '9':
+		return int(ch - '0'), true
+	case ch >= 'a' && ch <= 'f':
+		return int(ch-'a') + 10, true
+	case ch >= 'A' && ch <= 'F':
+		return int(ch-'A') + 10, true
+	}
+	return 0, false
+}
+
+// lexNumber reads integer (decimal, 0x hex, 0b binary, 0o octal) or float literals.
 // Returns TOK_NUM or TOK_FNUM. The fractional part is built as an integer
 // mantissa and divided once by 10^n so the result is single-rounded (matches
 // strconv.ParseFloat for inputs that fit in int64).
 func (c *Compiler) lexNumber() Token {
+	if c.input[c.pos] == '0' && c.pos+1 < len(c.input) {
+		next := c.input[c.pos+1]
+		if next == 'x' || next == 'X' {
+			c.pos += 2
+			value := 0
+			digits := 0
+			for c.pos < len(c.input) {
+				if c.input[c.pos] == '_' {
+					c.pos++
+					continue
+				}
+				d, ok := hexDigit(c.input[c.pos])
+				if !ok {
+					break
+				}
+				value = value*16 + d
+				digits++
+				c.pos++
+			}
+			if digits == 0 {
+				panic("invalid hex literal")
+			}
+			return Token{Type: TOK_NUM, Value: value}
+		}
+		if next == 'b' || next == 'B' {
+			c.pos += 2
+			value := 0
+			digits := 0
+			for c.pos < len(c.input) {
+				if c.input[c.pos] == '_' {
+					c.pos++
+					continue
+				}
+				if c.input[c.pos] != '0' && c.input[c.pos] != '1' {
+					break
+				}
+				value = value*2 + int(c.input[c.pos]-'0')
+				digits++
+				c.pos++
+			}
+			if digits == 0 {
+				panic("invalid binary literal")
+			}
+			return Token{Type: TOK_NUM, Value: value}
+		}
+		if next == 'o' || next == 'O' {
+			c.pos += 2
+			value := 0
+			digits := 0
+			for c.pos < len(c.input) {
+				if c.input[c.pos] == '_' {
+					c.pos++
+					continue
+				}
+				if c.input[c.pos] < '0' || c.input[c.pos] > '7' {
+					break
+				}
+				value = value*8 + int(c.input[c.pos]-'0')
+				digits++
+				c.pos++
+			}
+			if digits == 0 {
+				panic("invalid octal literal")
+			}
+			return Token{Type: TOK_NUM, Value: value}
+		}
+	}
 	value := 0
-	for c.pos < len(c.input) && unicode.IsDigit(rune(c.input[c.pos])) {
+	for c.pos < len(c.input) && (unicode.IsDigit(rune(c.input[c.pos])) || c.input[c.pos] == '_') {
+		if c.input[c.pos] == '_' {
+			c.pos++
+			continue
+		}
 		value = value*10 + int(c.input[c.pos]-'0')
 		c.pos++
 	}

@@ -310,6 +310,11 @@ func (c *Compiler) evalExpr(e Expr) Value {
 		switch e.Op {
 		case TOK_NOT:
 			return boolVal(!isTruthy(v))
+		case TOK_BITNOT:
+			if v.Tag != TagInt {
+				panic("invalid operand types")
+			}
+			return intVal(^v.I)
 		case TOK_MINUS:
 			switch v.Tag {
 			case TagInt:
@@ -348,6 +353,19 @@ func (c *Compiler) evalExpr(e Expr) Value {
 				panic("division by zero")
 			}
 			return intVal(l.I % r.I)
+		}
+		if e.Op == TOK_BITAND || e.Op == TOK_BITOR || e.Op == TOK_BITXOR {
+			if l.Tag != TagInt || r.Tag != TagInt {
+				panic("invalid operand types")
+			}
+			switch e.Op {
+			case TOK_BITAND:
+				return intVal(l.I & r.I)
+			case TOK_BITOR:
+				return intVal(l.I | r.I)
+			case TOK_BITXOR:
+				return intVal(l.I ^ r.I)
+			}
 		}
 		if e.Op == TOK_SHL || e.Op == TOK_SHR {
 			if l.Tag != TagInt || r.Tag != TagInt {

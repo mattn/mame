@@ -103,6 +103,12 @@ func compoundAssignOp(t TokenType) (TokenType, bool) {
 		return TOK_SHL, true
 	case TOK_SHR_ASSIGN:
 		return TOK_SHR, true
+	case TOK_BITAND_ASSIGN:
+		return TOK_BITAND, true
+	case TOK_BITOR_ASSIGN:
+		return TOK_BITOR, true
+	case TOK_BITXOR_ASSIGN:
+		return TOK_BITXOR, true
 	}
 	return 0, false
 }
@@ -251,13 +257,43 @@ func (c *Compiler) parseAnd() Expr {
 }
 
 func (c *Compiler) parseCmp() Expr {
-	left := c.parseShift()
+	left := c.parseBitOr()
 	for {
 		t := c.peek().Type
 		if t != TOK_EQ && t != TOK_NE && t != TOK_LT && t != TOK_LE && t != TOK_GT && t != TOK_GE {
 			break
 		}
 		op := c.consume(t).Type
+		right := c.parseBitOr()
+		left = &BinOp{Op: op, L: left, R: right}
+	}
+	return left
+}
+
+func (c *Compiler) parseBitOr() Expr {
+	left := c.parseBitXor()
+	for c.peek().Type == TOK_BITOR {
+		op := c.consume(TOK_BITOR).Type
+		right := c.parseBitXor()
+		left = &BinOp{Op: op, L: left, R: right}
+	}
+	return left
+}
+
+func (c *Compiler) parseBitXor() Expr {
+	left := c.parseBitAnd()
+	for c.peek().Type == TOK_BITXOR {
+		op := c.consume(TOK_BITXOR).Type
+		right := c.parseBitAnd()
+		left = &BinOp{Op: op, L: left, R: right}
+	}
+	return left
+}
+
+func (c *Compiler) parseBitAnd() Expr {
+	left := c.parseShift()
+	for c.peek().Type == TOK_BITAND {
+		op := c.consume(TOK_BITAND).Type
 		right := c.parseShift()
 		left = &BinOp{Op: op, L: left, R: right}
 	}
@@ -302,6 +338,14 @@ func (c *Compiler) parseUnary() Expr {
 	if c.peek().Type == TOK_NOT {
 		c.consume(TOK_NOT)
 		return &UnaryOp{Op: TOK_NOT, X: c.parseUnary()}
+	}
+	if c.peek().Type == TOK_BITNOT {
+		c.consume(TOK_BITNOT)
+		x := c.parseUnary()
+		if v, ok := x.(*NumLit); ok {
+			return &NumLit{Value: ^v.Value}
+		}
+		return &UnaryOp{Op: TOK_BITNOT, X: x}
 	}
 	if c.peek().Type == TOK_MINUS {
 		c.consume(TOK_MINUS)
