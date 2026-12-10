@@ -1,0 +1,33 @@
+# Sieve of Eratosthenes using array(n), sqrt(), floor(), for, and continue.
+# Usage: mame run examples/sieve.mame [N]
+
+func sieve(n) {
+  if n < 2 {
+    return []
+  }
+  composite = array(n + 1)
+  limit = floor(sqrt(n))
+  for p = 2; p <= limit; p += 1 {
+    if composite[p] {
+      continue
+    }
+    for m = p * p; m <= n; m += p {
+      composite[m] = 1
+    }
+  }
+  primes = []
+  for i = 2; i <= n; i += 1 {
+    if !composite[i] {
+      push(primes, i)
+    }
+  }
+  return primes
+}
+
+n = 50
+if narg() > 0 {
+  n = int(arg(1))
+}
+primes = sieve(n)
+println("primes up to", n, "(count=" + str(len(primes)) + "):")
+println(primes)

@@ -1,0 +1,50 @@
+# Bitwise operations, hex/bin/oct literals, popcount, and base formatting.
+# Usage: mame run examples/bitops.mame
+
+func popcount(n) {
+  c = 0
+  while n != 0 {
+    n &= n - 1
+    c += 1
+  }
+  return c
+}
+
+func to_hex(n) {
+  digits = "0123456789abcdef"
+  if n == 0 {
+    return "0x0"
+  }
+  out = ""
+  while n > 0 {
+    out = substr(digits, n & 0xf, 1) + out
+    n >>= 4
+  }
+  return "0x" + out
+}
+
+func to_bin(n) {
+  if n == 0 {
+    return "0b0"
+  }
+  out = ""
+  while n > 0 {
+    if n & 1 {
+      out = "1" + out
+    } else {
+      out = "0" + out
+    }
+    n >>= 1
+  }
+  return "0b" + out
+}
+
+a = 0b1010_1100
+b = 0x3f
+perm = 0o755
+
+println("a =", a, to_hex(a), to_bin(a), "popcount =", popcount(a))
+println("b =", b, to_hex(b), to_bin(b), "popcount =", popcount(b))
+println("perm (0o755) =", perm, to_hex(perm))
+println("a & b =", to_hex(a & b), "a | b =", to_hex(a | b), "a ^ b =", to_hex(a ^ b))
+println("~0 =", ~0, "mask low byte of ~a =", to_hex(~a & 0xff))
