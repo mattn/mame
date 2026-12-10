@@ -260,6 +260,26 @@ func TestEval(t *testing.T) {
 		{"1 << 3 | 1 << 1", nil, 10},
 		{"0xff & 0x0f == 15", nil, 1},
 		{"x=0x0f; x|=0xf0; x&=0x3c; x^=0x0c; x", nil, 0x30},
+		{"abs(-42)", nil, 42},
+		{"abs(42)", nil, 42},
+		{"int(abs(-3.5) * 2)", nil, 7},
+		{"min(10, 3)", nil, 3},
+		{"max(10, 3)", nil, 10},
+		{"min(-5, -2)", nil, -5},
+		{"int(min(2.5, 3) * 2)", nil, 5},
+		{"int(max(2, 3.5) * 2)", nil, 7},
+		{"int(sqrt(9))", nil, 3},
+		{"int(sqrt(2.25) * 2)", nil, 3},
+		{"floor(3.7)", nil, 3},
+		{"floor(3.0)", nil, 3},
+		{"floor(-3.0)", nil, -3},
+		{"floor(-3.2)", nil, -4},
+		{"floor(5)", nil, 5},
+		{"ceil(3.2)", nil, 4},
+		{"ceil(3.0)", nil, 3},
+		{"ceil(-3.0)", nil, -3},
+		{"ceil(-3.7)", nil, -3},
+		{"ceil(5)", nil, 5},
 	}
 
 	for _, tt := range tests {
@@ -443,6 +463,12 @@ func TestCompile(t *testing.T) {
 		{"x=5; println(~x)", nil, -6},
 		{"println(1 << 3 | 1 << 1)", nil, 10},
 		{"x=0x0f; x|=0xf0; x&=0x3c; x^=0x0c; println(x)", nil, 0x30},
+		{"println(abs(-42))", nil, 42},
+		{"println(min(10, 3))", nil, 3},
+		{"println(max(10, 3))", nil, 10},
+		{"println(int(sqrt(16)))", nil, 4},
+		{"println(floor(-3.2))", nil, -4},
+		{"println(ceil(3.2))", nil, 4},
 	}
 
 	tmpDir := t.TempDir()
@@ -551,6 +577,12 @@ func TestCompileString(t *testing.T) {
 		{`println(str(3.14))`, "3.14000000000000012\n"},
 		{`x = 1.25; println(x)`, "1.25\n"},
 		{`x = 1.5; println(-x)`, "-1.5\n"},
+		{`println()`, "\n"},
+		{`println("a", 1, 2.5)`, "a 1 2.5\n"},
+		{`print("x=", 10); println()`, "x=10\n"},
+		{`println(abs(-2.5))`, "2.5\n"},
+		{`println(sqrt(2.25))`, "1.5\n"},
+		{`println(min(1.5, 2), max(1, 2.5))`, "1.5 2.5\n"},
 	}
 
 	tmpDir := t.TempDir()
@@ -647,6 +679,10 @@ func TestEvalPanic(t *testing.T) {
 		{`1.5 & 1`, "invalid operand types"},
 		{`1 | "a"`, "invalid operand types"},
 		{`x = 1.5; ~x`, "invalid operand types"},
+		{`sqrt(-1)`, "sqrt of negative number"},
+		{`abs("a")`, "invalid operand types"},
+		{`min("a", 1)`, "invalid operand types"},
+		{`floor("a")`, "invalid operand types"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.expr, func(t *testing.T) {
@@ -694,6 +730,10 @@ func TestCompilePanic(t *testing.T) {
 		{`println(1.5 & 1)`, "invalid operand types"},
 		{`println(1 | "a")`, "invalid operand types"},
 		{`x = 1.5; println(~x)`, "invalid operand types"},
+		{`println(sqrt(-1))`, "sqrt of negative number"},
+		{`println(abs("a"))`, "invalid operand types"},
+		{`println(min("a", 1))`, "invalid operand types"},
+		{`println(floor("a"))`, "invalid operand types"},
 	}
 	tmpDir := t.TempDir()
 	for _, tt := range tests {
@@ -804,6 +844,7 @@ func TestEvalCompileMatch(t *testing.T) {
 		{"args", `println(narg()); i = 1; while i <= narg() { print(arg(i)); print(":"); println(len(arg(i))); i = i + 1 }`, []string{"hello", "123", "ほげ"}},
 		{"logic_for_continue", `s = 0; for i = 0; i < 10; i += 1 { if i % 2 == 0 || i == 7 { continue }; if i > 0 && i < 9 { s += i } }; println(s); println(!0); println(!0.0); println(!"")`, nil},
 		{"bitwise_literals", `a = 0b1100_1010; b = 0x0f; println(a & b); println(a | b); println(a ^ b); println(~a); println('Z' - 'A' + 1)`, nil},
+		{"multiarg_and_math", `println(); println("res:", abs(-7), abs(-2.5), min(3, 5), max(1.5, 2), sqrt(9), floor(-3.2), ceil(3.2)); print("a", 1, "b"); println()`, nil},
 	}
 
 	tmpDir := t.TempDir()

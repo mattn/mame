@@ -405,6 +405,10 @@ func (c *Compiler) parseFactor() Expr {
 			var args []Expr
 			if c.peek().Type != TOK_RPAREN {
 				args = append(args, c.parseExpr())
+				for c.peek().Type == TOK_COMMA {
+					c.consume(TOK_COMMA)
+					args = append(args, c.parseExpr())
+				}
 			}
 			c.consume(TOK_RPAREN)
 			if name == "arg" {
@@ -441,8 +445,8 @@ func (c *Compiler) parseFactor() Expr {
 				c.usesFloatToStr = true
 			}
 			if name == "print" || name == "println" {
-				if len(args) == 1 {
-					if _, ok := args[0].(*StrLit); ok {
+				for _, a := range args {
+					if _, ok := a.(*StrLit); ok {
 						c.usesPrintStr = true
 					} else {
 						c.usesPrint = true

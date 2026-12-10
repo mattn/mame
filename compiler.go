@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
@@ -30,8 +31,9 @@ type Compiler struct {
 	usesFloatToStr bool
 	usesRand       bool
 	usesPanic      bool
-	usesOpTypeErr  bool
-	usesNegShift   bool
+	usesOpTypeErr      bool
+	usesNegShift       bool
+	usesSqrtNeg        bool
 	strLits            []string
 	labelCnt           int
 	loopEndLabels      []string
@@ -214,33 +216,39 @@ func (c *Compiler) evalExpr(e Expr) Value {
 	case *CallExpr:
 		switch e.Name {
 		case "print":
-			if len(e.Args) != 1 {
-				panic(fmt.Sprintf("print takes 1 arg, got %d", len(e.Args)))
+			var last Value
+			for _, arg := range e.Args {
+				v := c.evalExpr(arg)
+				switch v.Tag {
+				case TagStr:
+					fmt.Fprint(c.evalOut(), v.S)
+				case TagFloat:
+					fmt.Fprint(c.evalOut(), formatFloatMame(v.F))
+				default:
+					fmt.Fprint(c.evalOut(), v.I)
+				}
+				last = v
 			}
-			v := c.evalExpr(e.Args[0])
-			switch v.Tag {
-			case TagStr:
-				fmt.Fprint(c.evalOut(), v.S)
-			case TagFloat:
-				fmt.Fprint(c.evalOut(), formatFloatMame(v.F))
-			default:
-				fmt.Fprint(c.evalOut(), v.I)
-			}
-			return v
+			return last
 		case "println":
-			if len(e.Args) != 1 {
-				panic(fmt.Sprintf("println takes 1 arg, got %d", len(e.Args)))
+			var last Value
+			for i, arg := range e.Args {
+				if i > 0 {
+					fmt.Fprint(c.evalOut(), " ")
+				}
+				v := c.evalExpr(arg)
+				switch v.Tag {
+				case TagStr:
+					fmt.Fprint(c.evalOut(), v.S)
+				case TagFloat:
+					fmt.Fprint(c.evalOut(), formatFloatMame(v.F))
+				default:
+					fmt.Fprint(c.evalOut(), v.I)
+				}
+				last = v
 			}
-			v := c.evalExpr(e.Args[0])
-			switch v.Tag {
-			case TagStr:
-				fmt.Fprintln(c.evalOut(), v.S)
-			case TagFloat:
-				fmt.Fprintln(c.evalOut(), formatFloatMame(v.F))
-			default:
-				fmt.Fprintln(c.evalOut(), v.I)
-			}
-			return v
+			fmt.Fprintln(c.evalOut())
+			return last
 		case "int":
 			if len(e.Args) != 1 {
 				panic(fmt.Sprintf("int takes 1 arg, got %d", len(e.Args)))
@@ -311,13 +319,102 @@ func (c *Compiler) evalExpr(e Expr) Value {
 			panic(v.S)
 		case "rand":
 			if len(e.Args) != 0 {
-				panic(fmt.Sprintf("rand takes 0 args, got %d", len(e.Args)))
+				c.errorAt(e.Line, e.Col, "rand takes 0 args, got %d", len(e.Args))
 			}
 			var b [8]byte
 			if _, err := rand.Read(b[:]); err != nil {
 				panic(fmt.Sprintf("rand(): %v", err))
 			}
 			return intVal(int(binary.LittleEndian.Uint64(b[:]) >> 1))
+		case "abs":
+			if len(e.Args) != 1 {
+				c.errorAt(e.Line, e.Col, "abs takes 1 arg, got %d", len(e.Args))
+			}
+			v := c.evalExpr(e.Args[0])
+			switch v.Tag {
+			case TagInt:
+				if v.I < 0 {
+					return intVal(-v.I)
+				}
+				return v
+			case TagFloat:
+				return floatVal(math.Abs(v.F))
+			default:
+				panic("invalid operand types")
+			}
+		case "min", "max":
+			if len(e.Args) != 2 {
+				c.errorAt(e.Line, e.Col, "%s takes 2 args, got %d", e.Name, len(e.Args))
+			}
+			a := c.evalExpr(e.Args[0])
+			b := c.evalExpr(e.Args[1])
+			if a.Tag == TagStr || b.Tag == TagStr {
+				panic("invalid operand types")
+			}
+			if a.Tag == TagFloat || b.Tag == TagFloat {
+				af := a.F
+				if a.Tag == TagInt {
+					af = float64(a.I)
+				}
+				bf := b.F
+				if b.Tag == TagInt {
+					bf = float64(b.I)
+				}
+				if e.Name == "min" {
+					if af < bf {
+						return floatVal(af)
+					}
+					return floatVal(bf)
+				}
+				if af > bf {
+					return floatVal(af)
+				}
+				return floatVal(bf)
+			}
+			if e.Name == "min" {
+				if a.I < b.I {
+					return a
+				}
+				return b
+			}
+			if a.I > b.I {
+				return a
+			}
+			return b
+		case "sqrt":
+			if len(e.Args) != 1 {
+				c.errorAt(e.Line, e.Col, "sqrt takes 1 arg, got %d", len(e.Args))
+			}
+			v := c.evalExpr(e.Args[0])
+			var f float64
+			switch v.Tag {
+			case TagInt:
+				f = float64(v.I)
+			case TagFloat:
+				f = v.F
+			default:
+				panic("invalid operand types")
+			}
+			if f < 0 {
+				panic("sqrt of negative number")
+			}
+			return floatVal(math.Sqrt(f))
+		case "floor", "ceil":
+			if len(e.Args) != 1 {
+				c.errorAt(e.Line, e.Col, "%s takes 1 arg, got %d", e.Name, len(e.Args))
+			}
+			v := c.evalExpr(e.Args[0])
+			switch v.Tag {
+			case TagInt:
+				return v
+			case TagFloat:
+				if e.Name == "floor" {
+					return intVal(int(math.Floor(v.F)))
+				}
+				return intVal(int(math.Ceil(v.F)))
+			default:
+				panic("invalid operand types")
+			}
 		}
 		c.errorAt(e.Line, e.Col, "unknown function: %s", e.Name)
 	case *StrLit:
@@ -563,6 +660,7 @@ func (c *Compiler) Compile(w io.Writer) (err error) {
 	c.usesPanic = false
 	c.usesOpTypeErr = false
 	c.usesNegShift = false
+	c.usesSqrtNeg = false
 	c.usesRand = false
 	c.usesPrintFloat = false
 

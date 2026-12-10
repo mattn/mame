@@ -619,12 +619,156 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		return
 	case "rand":
 		if len(e.Args) != 0 {
-			panic(fmt.Sprintf("rand takes 0 args, got %d", len(e.Args)))
+			c.errorAt(e.Line, e.Col, "rand takes 0 args, got %d", len(e.Args))
 		}
 		c.usesRand = true
 		write(w, "  call __rand", "Random 63-bit int")
 		write(w, "  pushq $0", "Tag = INT")
 		write(w, "  pushq %rax", "Push value")
+		return
+	case "abs":
+		if len(e.Args) != 1 {
+			c.errorAt(e.Line, e.Col, "abs takes 1 arg, got %d", len(e.Args))
+		}
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.emitExpr(w, e.Args[0])
+		write(w, "  popq %rax", "X payload")
+		write(w, "  popq %r10", "X tag")
+		id := c.labelCnt
+		c.labelCnt++
+		write(w, "  cmpq $1, %r10", "STR?")
+		write(w, "  je __op_type_err")
+		write(w, "  testq %r10, %r10", "INT?")
+		write(w, fmt.Sprintf("  jnz .Labs_flt_%d", id))
+		write(w, "  testq %rax, %rax")
+		write(w, fmt.Sprintf("  jns .Labs_int_done_%d", id))
+		write(w, "  negq %rax")
+		write(w, fmt.Sprintf(".Labs_int_done_%d:", id))
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq %rax")
+		write(w, fmt.Sprintf("  jmp .Labs_done_%d", id))
+		write(w, fmt.Sprintf(".Labs_flt_%d:", id))
+		write(w, "  btrq $63, %rax", "Clear sign bit (float abs)")
+		write(w, "  pushq $2", "Tag = FLOAT")
+		write(w, "  pushq %rax")
+		write(w, fmt.Sprintf(".Labs_done_%d:", id))
+		return
+	case "min", "max":
+		if len(e.Args) != 2 {
+			c.errorAt(e.Line, e.Col, "%s takes 2 args, got %d", e.Name, len(e.Args))
+		}
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.emitExpr(w, e.Args[0])
+		c.emitExpr(w, e.Args[1])
+		write(w, "  popq %rax", "B payload")
+		write(w, "  popq %r9", "B tag")
+		write(w, "  popq %rbx", "A payload")
+		write(w, "  popq %r10", "A tag")
+		id := c.labelCnt
+		c.labelCnt++
+		write(w, "  testq %r9, %r9")
+		write(w, fmt.Sprintf("  jnz .Lmm_flt_%d", id))
+		write(w, "  testq %r10, %r10")
+		write(w, fmt.Sprintf("  jnz .Lmm_flt_%d", id))
+		// Both INT: rbx = A, rax = B
+		write(w, "  cmpq %rax, %rbx")
+		if e.Name == "min" {
+			write(w, "  cmovlq %rbx, %rax", "A < B -> A")
+		} else {
+			write(w, "  cmovgq %rbx, %rax", "A > B -> A")
+		}
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq %rax")
+		write(w, fmt.Sprintf("  jmp .Lmm_done_%d", id))
+		write(w, fmt.Sprintf(".Lmm_flt_%d:", id))
+		write(w, "  cmpq $1, %r9")
+		write(w, "  je __op_type_err")
+		write(w, "  cmpq $1, %r10")
+		write(w, "  je __op_type_err")
+		write(w, "  testq %r9, %r9")
+		write(w, fmt.Sprintf("  jnz .Lmm_b_flt_%d", id))
+		write(w, "  cvtsi2sd %rax, %xmm1")
+		write(w, fmt.Sprintf("  jmp .Lmm_b_done_%d", id))
+		write(w, fmt.Sprintf(".Lmm_b_flt_%d:", id))
+		write(w, "  movq %rax, %xmm1")
+		write(w, fmt.Sprintf(".Lmm_b_done_%d:", id))
+		write(w, "  testq %r10, %r10")
+		write(w, fmt.Sprintf("  jnz .Lmm_a_flt_%d", id))
+		write(w, "  cvtsi2sd %rbx, %xmm0")
+		write(w, fmt.Sprintf("  jmp .Lmm_a_done_%d", id))
+		write(w, fmt.Sprintf(".Lmm_a_flt_%d:", id))
+		write(w, "  movq %rbx, %xmm0")
+		write(w, fmt.Sprintf(".Lmm_a_done_%d:", id))
+		if e.Name == "min" {
+			write(w, "  minsd %xmm1, %xmm0")
+		} else {
+			write(w, "  maxsd %xmm1, %xmm0")
+		}
+		write(w, "  movq %xmm0, %rax")
+		write(w, "  pushq $2", "Tag = FLOAT")
+		write(w, "  pushq %rax")
+		write(w, fmt.Sprintf(".Lmm_done_%d:", id))
+		return
+	case "sqrt":
+		if len(e.Args) != 1 {
+			c.errorAt(e.Line, e.Col, "sqrt takes 1 arg, got %d", len(e.Args))
+		}
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.usesSqrtNeg = true
+		c.emitExpr(w, e.Args[0])
+		write(w, "  popq %rax", "X payload")
+		write(w, "  popq %r10", "X tag")
+		id := c.labelCnt
+		c.labelCnt++
+		write(w, "  cmpq $1, %r10", "STR?")
+		write(w, "  je __op_type_err")
+		write(w, "  testq %r10, %r10", "INT?")
+		write(w, fmt.Sprintf("  jnz .Lsqrt_flt_%d", id))
+		write(w, "  cvtsi2sd %rax, %xmm0")
+		write(w, fmt.Sprintf("  jmp .Lsqrt_chk_%d", id))
+		write(w, fmt.Sprintf(".Lsqrt_flt_%d:", id))
+		write(w, "  movq %rax, %xmm0")
+		write(w, fmt.Sprintf(".Lsqrt_chk_%d:", id))
+		write(w, "  pxor %xmm1, %xmm1", "0.0")
+		write(w, "  ucomisd %xmm1, %xmm0", "x < 0.0?")
+		write(w, "  jb __sqrt_neg")
+		write(w, "  sqrtsd %xmm0, %xmm0")
+		write(w, "  movq %xmm0, %rax")
+		write(w, "  pushq $2", "Tag = FLOAT")
+		write(w, "  pushq %rax")
+		return
+	case "floor", "ceil":
+		if len(e.Args) != 1 {
+			c.errorAt(e.Line, e.Col, "%s takes 1 arg, got %d", e.Name, len(e.Args))
+		}
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.emitExpr(w, e.Args[0])
+		write(w, "  popq %rax", "X payload")
+		write(w, "  popq %r10", "X tag")
+		id := c.labelCnt
+		c.labelCnt++
+		write(w, "  cmpq $1, %r10", "STR?")
+		write(w, "  je __op_type_err")
+		write(w, "  testq %r10, %r10", "INT?")
+		write(w, fmt.Sprintf("  jz .Lfc_done_%d", id))
+		write(w, "  movq %rax, %xmm0")
+		write(w, "  cvttsd2si %xmm0, %rax", "truncate toward 0")
+		write(w, "  cvtsi2sd %rax, %xmm1")
+		write(w, "  ucomisd %xmm1, %xmm0")
+		if e.Name == "floor" {
+			write(w, fmt.Sprintf("  jae .Lfc_done_%d", id))
+			write(w, "  decq %rax", "floor adjustment for negative frac")
+		} else {
+			write(w, fmt.Sprintf("  jbe .Lfc_done_%d", id))
+			write(w, "  incq %rax", "ceil adjustment for positive frac")
+		}
+		write(w, fmt.Sprintf(".Lfc_done_%d:", id))
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq %rax")
 		return
 	case "panic":
 		if len(e.Args) != 1 {
@@ -649,23 +793,41 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, "  pushq $0", "Dummy result")
 		return
 	case "print", "println":
-		if len(e.Args) != 1 {
-			panic(fmt.Sprintf("%s takes 1 arg, got %d", e.Name, len(e.Args)))
-		}
-		if str, ok := e.Args[0].(*StrLit); ok {
-			idx := len(c.strLits)
-			c.strLits = append(c.strLits, str.Value)
-			c.usesPrintStr = true
-			label := fmt.Sprintf(".Lstr_%d", idx)
-			c.emitPrintStrCall(w, label, len(str.Value))
-			if e.Name == "println" {
+		isPrintln := e.Name == "println"
+		if len(e.Args) == 0 {
+			if isPrintln {
+				c.usesPrintStr = true
 				c.emitPrintNl(w)
 			}
 			write(w, "  pushq $0", "Tag = INT")
 			write(w, "  pushq $0", "Dummy result")
 			return
 		}
-		c.emitDynamicPrint(w, e.Args[0], e.Name == "println")
+		for i, arg := range e.Args {
+			if i > 0 {
+				write(w, "  addq $16, %rsp", "Discard previous arg result")
+				if isPrintln {
+					c.usesPrintStr = true
+					c.emitPrintSpace(w)
+				}
+			}
+			if str, ok := arg.(*StrLit); ok {
+				idx := len(c.strLits)
+				c.strLits = append(c.strLits, str.Value)
+				c.usesPrintStr = true
+				label := fmt.Sprintf(".Lstr_%d", idx)
+				c.emitPrintStrCall(w, label, len(str.Value))
+				write(w, "  pushq $0", "Tag = INT")
+				write(w, "  pushq $0", "Dummy result")
+			} else {
+				c.emitDynamicPrint(w, arg, false)
+			}
+		}
+		if isPrintln {
+			c.usesPrintStr = true
+			c.emitPrintNl(w)
+		}
+		return
 	default:
 		c.errorAt(e.Line, e.Col, "unknown function: %s", e.Name)
 	}
@@ -740,6 +902,17 @@ func (c *Compiler) emitPrintNl(w io.Writer) {
 		write(w, "  movq $1, %rsi", "Length 1")
 	}
 	write(w, "  call __print_str", "Print newline")
+}
+
+func (c *Compiler) emitPrintSpace(w io.Writer) {
+	if runtime.GOOS == "windows" {
+		write(w, "  leaq .Lsp(%rip), %rcx", "Space ptr")
+		write(w, "  movq $1, %rdx", "Length 1")
+	} else {
+		write(w, "  leaq .Lsp(%rip), %rdi", "Space ptr")
+		write(w, "  movq $1, %rsi", "Length 1")
+	}
+	write(w, "  call __print_str", "Print space")
 }
 
 func (c *Compiler) emitBssVars(w io.Writer) {
@@ -1234,6 +1407,13 @@ func (c *Compiler) emitPanic(w io.Writer) {
 			write(w, "  jmp __panic", "Tail-call panic")
 			write(w, "")
 		}
+		if c.usesSqrtNeg {
+			write(w, "__sqrt_neg:")
+			write(w, "  leaq .Lerr_sqrt(%rip), %rcx", "Buffer")
+			write(w, "  movq $23, %rdx", "Length")
+			write(w, "  jmp __panic", "Tail-call panic")
+			write(w, "")
+		}
 		return
 	}
 	write(w, "__panic:")
@@ -1267,6 +1447,13 @@ func (c *Compiler) emitPanic(w io.Writer) {
 		write(w, "__neg_shift:")
 		write(w, "  leaq .Lerr_negshift(%rip), %rdi", "Buffer")
 		write(w, "  movq $21, %rsi", "Length")
+		write(w, "  jmp __panic", "Tail-call panic")
+		write(w, "")
+	}
+	if c.usesSqrtNeg {
+		write(w, "__sqrt_neg:")
+		write(w, "  leaq .Lerr_sqrt(%rip), %rdi", "Buffer")
+		write(w, "  movq $23, %rsi", "Length")
 		write(w, "  jmp __panic", "Tail-call panic")
 		write(w, "")
 	}
@@ -1589,7 +1776,7 @@ func (c *Compiler) emitRand(w io.Writer) {
 }
 
 func (c *Compiler) emitData(w io.Writer) {
-	if len(c.strLits) == 0 && !c.usesPrintStr && !c.usesArg && !c.usesPanic && !c.usesStrToFloat && !c.usesFloatRender() && !c.usesOpTypeErr && !c.usesNegShift {
+	if len(c.strLits) == 0 && !c.usesPrintStr && !c.usesArg && !c.usesPanic && !c.usesStrToFloat && !c.usesFloatRender() && !c.usesOpTypeErr && !c.usesNegShift && !c.usesSqrtNeg {
 		return
 	}
 	write(w, ".data")
@@ -1602,6 +1789,10 @@ func (c *Compiler) emitData(w io.Writer) {
 	if c.usesPrintStr || c.usesPanic {
 		write(w, ".Lnl:")
 		write(w, `.ascii "\n"`)
+	}
+	if c.usesPrintStr {
+		write(w, ".Lsp:")
+		write(w, `.ascii " "`)
 	}
 	if c.usesArg {
 		write(w, ".Lerr_oob:")
@@ -1618,6 +1809,10 @@ func (c *Compiler) emitData(w io.Writer) {
 	if c.usesNegShift {
 		write(w, ".Lerr_negshift:")
 		write(w, `.ascii "negative shift amount"`)
+	}
+	if c.usesSqrtNeg {
+		write(w, ".Lerr_sqrt:")
+		write(w, `.ascii "sqrt of negative number"`)
 	}
 	if c.usesStrToFloat {
 		write(w, ".Lerr_float:")
