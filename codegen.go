@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"runtime"
 	"strings"
 )
 
@@ -377,7 +376,7 @@ func (c *Compiler) emitExpr(w io.Writer, e Expr) {
 		write(w, "  pushq $1", "Tag = STR")
 		write(w, "  pushq %rax", "Push heap obj ptr")
 	case *NargExpr:
-		if runtime.GOOS == "windows" {
+		if c.goos() == "windows" || c.goos() == "darwin" {
 			write(w, "  movq argc_storage(%rip), %rax", "argc")
 		} else {
 			write(w, "  movq argv_base(%rip), %rax", "argv base")
@@ -1295,7 +1294,7 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, "  popq %r10", "Pop tag")
 		write(w, "  cmpq $1, %r10", "Tag == STR?")
 		write(w, "  jne __op_type_err")
-		if runtime.GOOS == "windows" {
+		if c.goos() == "windows" {
 			write(w, "  movq 8(%rax), %rdx", "len -> arg2")
 			write(w, "  leaq 16(%rax), %rcx", "bytes -> arg1")
 		} else {
@@ -1383,7 +1382,7 @@ func (c *Compiler) emitDynamicPrint(w io.Writer, arg Expr, isPrintln bool) {
 }
 
 func (c *Compiler) emitPrintStrCall(w io.Writer, label string, length int) {
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, fmt.Sprintf("  leaq %s+16(%%rip), %%rcx", label), "Bytes ptr (skip header)")
 		write(w, fmt.Sprintf("  movq $%d, %%rdx", length), "Length")
 	} else {
@@ -1394,7 +1393,7 @@ func (c *Compiler) emitPrintStrCall(w io.Writer, label string, length int) {
 }
 
 func (c *Compiler) emitPrintNl(w io.Writer) {
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "  leaq .Lnl(%rip), %rcx", "Newline ptr")
 		write(w, "  movq $1, %rdx", "Length 1")
 	} else {
@@ -1405,7 +1404,7 @@ func (c *Compiler) emitPrintNl(w io.Writer) {
 }
 
 func (c *Compiler) emitPrintSpace(w io.Writer) {
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "  leaq .Lsp(%rip), %rcx", "Space ptr")
 		write(w, "  movq $1, %rdx", "Length 1")
 	} else {
@@ -1462,6 +1461,56 @@ func (c *Compiler) compileLinux(w io.Writer) error {
 	if c.usesPrint || c.usesFloatRender() {
 		write(w, "buffer:")
 		write(w, fmt.Sprintf(".space %d", numericBufSize()), "buffer for number")
+	}
+	c.emitHeapBss(w)
+	c.emitBssVars(w)
+	return nil
+}
+
+func (c *Compiler) compileDarwin(w io.Writer) error {
+	write(w, ".text")
+	write(w, ".globl _main")
+	write(w, "")
+	write(w, "_main:")
+	write(w, "  pushq %rbp", "Align stack to 16B")
+	write(w, "  movq %rsp, %rbp")
+	if c.usesArg {
+		write(w, "  movq %rdi, argc_storage(%rip)", "Save argc")
+		write(w, "  movq %rsi, argv_ptr(%rip)", "Save argv")
+	}
+	c.emitProgram(w)
+	write(w, "  xorq %rdi, %rdi", "Exit code 0")
+	write(w, "  call _exit")
+	write(w, "")
+	c.emitUserFuncs(w)
+	c.emitStrToInt(w)
+	c.emitStrToFloat(w)
+	c.emitArgGet(w)
+	c.emitArgOob(w)
+	c.emitPanic(w)
+	c.emitAlloc(w)
+	c.emitIntToStr(w)
+	c.emitFloatRender(w)
+	c.emitFloatToStr(w)
+	c.emitPrintln(w)
+	c.emitPrintFloat(w)
+	c.emitPrintlnStr(w)
+	c.emitPrintVal(w)
+	c.emitStrHelpers(w)
+	c.emitArrayHelpers(w)
+	c.emitIOHelpers(w)
+	c.emitRand(w)
+	c.emitData(w)
+	write(w, ".bss")
+	if c.usesPrint || c.usesFloatRender() {
+		write(w, "buffer:")
+		write(w, fmt.Sprintf(".space %d", numericBufSize()), "buffer for number")
+	}
+	if c.usesArg {
+		write(w, "argv_ptr:")
+		write(w, ".space 8", "char** argv")
+		write(w, "argc_storage:")
+		write(w, ".space 8", "int argc")
 	}
 	c.emitHeapBss(w)
 	c.emitBssVars(w)
@@ -1643,7 +1692,7 @@ func (c *Compiler) emitStrToFloat(w io.Writer) {
 	write(w, ".Latof_ret:")
 	write(w, "  ret", "Return")
 	write(w, "")
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "__atof_invalid:")
 		write(w, "  leaq .Lerr_float(%rip), %rcx", "Buffer")
 		write(w, "  movq $20, %rdx", "Length")
@@ -1760,7 +1809,7 @@ func (c *Compiler) emitAlloc(w io.Writer) {
 	write(w, "  cmpq %rdx, %rax")
 	write(w, "  cmovbq %rdx, %rax", "chunk = max(4MiB, total)")
 	write(w, "  movq %rax, 40(%rsp)", "spill chunkSize")
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "  xorq %rcx, %rcx", "lpAddress = NULL")
 		write(w, "  movq %rax, %rdx", "dwSize = chunkSize")
 		write(w, "  movq $0x3000, %r8", "MEM_COMMIT | MEM_RESERVE")
@@ -1768,6 +1817,16 @@ func (c *Compiler) emitAlloc(w io.Writer) {
 		write(w, "  call VirtualAlloc")
 		write(w, "  testq %rax, %rax")
 		write(w, "  jz __oom")
+	} else if c.goos() == "darwin" {
+		write(w, "  movq %rax, %rsi", "length = chunkSize")
+		write(w, "  xorq %rdi, %rdi", "addr = NULL")
+		write(w, "  movq $3, %rdx", "PROT_READ | PROT_WRITE")
+		write(w, "  movq $0x1002, %rcx", "MAP_PRIVATE | MAP_ANON (macOS)")
+		write(w, "  movq $-1, %r8", "fd = -1")
+		write(w, "  xorq %r9, %r9", "offset = 0")
+		write(w, "  call _mmap")
+		write(w, "  cmpq $-1, %rax", "MAP_FAILED?")
+		write(w, "  je __oom")
 	} else {
 		write(w, "  movq %rax, %rsi", "length = chunkSize")
 		write(w, "  xorq %rdi, %rdi", "addr = NULL")
@@ -1868,19 +1927,27 @@ func (c *Compiler) emitArgGet(w io.Writer) {
 	if !c.usesArg {
 		return
 	}
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		c.emitArgGetWindows(w)
 		return
 	}
 	write(w, "__arg_get:")
 	write(w, "  cmpq $1, %rdi", "idx >= 1?")
 	write(w, "  jl __arg_oob", "out of range")
-	write(w, "  movq argv_base(%rip), %r11", "argv base")
-	write(w, "  movq (%r11), %rax", "argc")
-	write(w, "  cmpq %rax, %rdi", "idx < argc?")
-	write(w, "  jge __arg_oob", "out of range")
-	write(w, "  incq %rdi", "N+1 (skip argc slot in argv frame)")
-	write(w, "  movq (%r11,%rdi,8), %rsi", "argv[N] (UTF-8 ptr)")
+	if c.goos() == "darwin" {
+		write(w, "  movq argc_storage(%rip), %rax", "argc")
+		write(w, "  cmpq %rax, %rdi", "idx < argc?")
+		write(w, "  jge __arg_oob", "out of range")
+		write(w, "  movq argv_ptr(%rip), %r11", "argv base")
+		write(w, "  movq (%r11,%rdi,8), %rsi", "argv[N] (UTF-8 ptr)")
+	} else {
+		write(w, "  movq argv_base(%rip), %r11", "argv base")
+		write(w, "  movq (%r11), %rax", "argc")
+		write(w, "  cmpq %rax, %rdi", "idx < argc?")
+		write(w, "  jge __arg_oob", "out of range")
+		write(w, "  incq %rdi", "N+1 (skip argc slot in argv frame)")
+		write(w, "  movq (%r11,%rdi,8), %rsi", "argv[N] (UTF-8 ptr)")
+	}
 	write(w, "  movq %rsi, %rcx", "Walk from start")
 	write(w, "__arg_get_len:")
 	write(w, "  cmpb $0, (%rcx)", "Null byte?")
@@ -1963,7 +2030,7 @@ func (c *Compiler) emitArgOob(w io.Writer) {
 	if !c.usesArg {
 		return
 	}
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "__arg_oob:")
 		write(w, "  subq $40, %rsp", "shadow + 5th arg (no return path)")
 		write(w, "  movq $-12, %rcx", "STD_ERROR_HANDLE")
@@ -1976,6 +2043,18 @@ func (c *Compiler) emitArgOob(w io.Writer) {
 		write(w, "  call WriteFile", "Write to stderr")
 		write(w, "  movq $1, %rcx", "Exit code 1")
 		write(w, "  call ExitProcess", "Exit (no return)")
+		write(w, "")
+		return
+	}
+	if c.goos() == "darwin" {
+		write(w, "__arg_oob:")
+		write(w, "  subq $8, %rsp", "align stack")
+		write(w, "  movq $2, %rdi", "stderr")
+		write(w, "  leaq .Lerr_oob(%rip), %rsi", "Buffer")
+		write(w, "  movq $17, %rdx", "Length")
+		write(w, "  call _write")
+		write(w, "  movq $1, %rdi", "Status 1")
+		write(w, "  call _exit")
 		write(w, "")
 		return
 	}
@@ -1998,7 +2077,7 @@ func (c *Compiler) emitPanic(w io.Writer) {
 	if !c.usesPanic && !c.usesHeap() {
 		return
 	}
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "__panic:")
 		write(w, "  subq $56, %rsp", "Shadow + 5th arg + spill")
 		write(w, "  movq %rcx, 40(%rsp)", "Spill bytes ptr")
@@ -2070,21 +2149,39 @@ func (c *Compiler) emitPanic(w io.Writer) {
 		}
 		return
 	}
-	write(w, "__panic:")
-	write(w, "  movq %rsi, %rdx", "Length to RDX (syscall arg 3)")
-	write(w, "  movq %rdi, %rsi", "Buffer to RSI (syscall arg 2)")
-	write(w, "  movq $2, %rdi", "stderr")
-	write(w, "  movq $1, %rax", "Syscall: write")
-	write(w, "  syscall", "Call kernel")
-	write(w, "  movq $1, %rax", "Syscall: write")
-	write(w, "  movq $2, %rdi", "stderr")
-	write(w, "  leaq .Lnl(%rip), %rsi", "Newline ptr")
-	write(w, "  movq $1, %rdx", "Length 1")
-	write(w, "  syscall", "Write trailing newline")
-	write(w, "  movq $60, %rax", "Syscall: exit")
-	write(w, "  movq $1, %rdi", "Status 1")
-	write(w, "  syscall", "Call kernel (no return)")
-	write(w, "")
+	if c.goos() == "darwin" {
+		write(w, "__panic:")
+		write(w, "  subq $24, %rsp", "spills + 16B align")
+		write(w, "  movq %rdi, 0(%rsp)")
+		write(w, "  movq %rsi, 8(%rsp)")
+		write(w, "  movq $2, %rdi", "stderr")
+		write(w, "  movq 0(%rsp), %rsi")
+		write(w, "  movq 8(%rsp), %rdx")
+		write(w, "  call _write")
+		write(w, "  movq $2, %rdi", "stderr")
+		write(w, "  leaq .Lnl(%rip), %rsi")
+		write(w, "  movq $1, %rdx")
+		write(w, "  call _write")
+		write(w, "  movq $1, %rdi", "Status 1")
+		write(w, "  call _exit")
+		write(w, "")
+	} else {
+		write(w, "__panic:")
+		write(w, "  movq %rsi, %rdx", "Length to RDX (syscall arg 3)")
+		write(w, "  movq %rdi, %rsi", "Buffer to RSI (syscall arg 2)")
+		write(w, "  movq $2, %rdi", "stderr")
+		write(w, "  movq $1, %rax", "Syscall: write")
+		write(w, "  syscall", "Call kernel")
+		write(w, "  movq $1, %rax", "Syscall: write")
+		write(w, "  movq $2, %rdi", "stderr")
+		write(w, "  leaq .Lnl(%rip), %rsi", "Newline ptr")
+		write(w, "  movq $1, %rdx", "Length 1")
+		write(w, "  syscall", "Write trailing newline")
+		write(w, "  movq $60, %rax", "Syscall: exit")
+		write(w, "  movq $1, %rdi", "Status 1")
+		write(w, "  syscall", "Call kernel (no return)")
+		write(w, "")
+	}
 	write(w, "__div_zero:")
 	write(w, "  leaq .Lerr_div(%rip), %rdi", "Buffer")
 	write(w, "  movq $16, %rsi", "Length")
@@ -2138,7 +2235,7 @@ func (c *Compiler) emitPrintln(w io.Writer) {
 	if !c.usesPrint {
 		return
 	}
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		c.emitPrintlnWindows(w)
 		return
 	}
@@ -2165,14 +2262,27 @@ func (c *Compiler) emitPrintln(w io.Writer) {
 	write(w, "  decq %r9", "Move back")
 	write(w, ".Lpi_pos:")
 	write(w, "  incq %r9", "First char")
-	write(w, "  movq $1, %rax", "Syscall: write")
-	write(w, "  movq $1, %rdi", "Stdout")
-	write(w, "  movq %r9, %rsi", "Buffer")
-	write(w, fmt.Sprintf("  leaq buffer+%d(%%rip), %%rdx", numericBufSize()), "Past end of buffer")
-	write(w, "  subq %r9, %rdx", "Length")
-	write(w, "  syscall", "Call kernel")
-	write(w, "  movq %r10, %rax", "Return original value")
-	write(w, "  ret", "Return")
+	if c.goos() == "darwin" {
+		write(w, "  subq $24, %rsp", "spill r10 + 16B align")
+		write(w, "  movq %r10, 0(%rsp)")
+		write(w, "  movq $1, %rdi", "Stdout")
+		write(w, "  movq %r9, %rsi", "Buffer")
+		write(w, fmt.Sprintf("  leaq buffer+%d(%%rip), %%rdx", numericBufSize()), "Past end of buffer")
+		write(w, "  subq %r9, %rdx", "Length")
+		write(w, "  call _write")
+		write(w, "  movq 0(%rsp), %rax", "Return original value")
+		write(w, "  addq $24, %rsp")
+		write(w, "  ret", "Return")
+	} else {
+		write(w, "  movq $1, %rax", "Syscall: write")
+		write(w, "  movq $1, %rdi", "Stdout")
+		write(w, "  movq %r9, %rsi", "Buffer")
+		write(w, fmt.Sprintf("  leaq buffer+%d(%%rip), %%rdx", numericBufSize()), "Past end of buffer")
+		write(w, "  subq %r9, %rdx", "Length")
+		write(w, "  syscall", "Call kernel")
+		write(w, "  movq %r10, %rax", "Return original value")
+		write(w, "  ret", "Return")
+	}
 	write(w, "")
 }
 
@@ -2314,7 +2424,7 @@ func (c *Compiler) emitPrintFloat(w io.Writer) {
 		return
 	}
 	write(w, "__print_float:")
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "  subq $56, %rsp")
 		write(w, "  call __float_render")
 		write(w, "  movq %rax, %rcx")
@@ -2339,7 +2449,7 @@ func (c *Compiler) emitFloatToStr(w io.Writer) {
 		return
 	}
 	write(w, "__float_to_str:")
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "  subq $56, %rsp", "32 shadow + 24 spill")
 		write(w, "  call __float_render")
 		write(w, "  movq %rax, 32(%rsp)", "spill start")
@@ -2384,8 +2494,20 @@ func (c *Compiler) emitPrintlnStr(w io.Writer) {
 	if !c.usesPrintStr {
 		return
 	}
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		c.emitPrintlnStrWindows(w)
+		return
+	}
+	if c.goos() == "darwin" {
+		write(w, "__print_str:")
+		write(w, "  subq $8, %rsp", "align stack")
+		write(w, "  movq %rsi, %rdx", "Length")
+		write(w, "  movq %rdi, %rsi", "Buffer")
+		write(w, "  movq $1, %rdi", "Stdout")
+		write(w, "  call _write")
+		write(w, "  addq $8, %rsp")
+		write(w, "  ret")
+		write(w, "")
 		return
 	}
 	write(w, "__print_str:")
@@ -2430,7 +2552,7 @@ func (c *Compiler) emitPrintVal(w io.Writer) {
 	write(w, "  cmpq $3, %rdi", "ARRAY?")
 	write(w, "  je .Lpv_array")
 	// STR: rsi = heap obj ptr
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "  movq 8(%rsi), %rdx")
 		write(w, "  leaq 16(%rsi), %rcx")
 	} else {
@@ -2443,7 +2565,7 @@ func (c *Compiler) emitPrintVal(w io.Writer) {
 	write(w, "  addq $40, %rsp")
 	write(w, "  ret")
 	write(w, ".Lpv_int:")
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "  movq %rsi, %rcx")
 	} else {
 		write(w, "  movq %rsi, %rdi")
@@ -2460,7 +2582,7 @@ func (c *Compiler) emitPrintVal(w io.Writer) {
 	write(w, ".Lpv_array:")
 	write(w, "  movq %rsi, 0(%rsp)", "arr obj")
 	write(w, "  movq $0, 8(%rsp)", "i = 0")
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "  leaq .Llbrack(%rip), %rcx")
 		write(w, "  movq $1, %rdx")
 	} else {
@@ -2475,7 +2597,7 @@ func (c *Compiler) emitPrintVal(w io.Writer) {
 	write(w, "  jae .Lpv_arr_end")
 	write(w, "  testq %r11, %r11")
 	write(w, "  jz .Lpv_arr_elem")
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "  leaq .Lcomma_sp(%rip), %rcx")
 		write(w, "  movq $2, %rdx")
 	} else {
@@ -2494,7 +2616,7 @@ func (c *Compiler) emitPrintVal(w io.Writer) {
 	write(w, "  incq 8(%rsp)")
 	write(w, "  jmp .Lpv_arr_loop")
 	write(w, ".Lpv_arr_end:")
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "  leaq .Lrbrack(%rip), %rcx")
 		write(w, "  movq $1, %rdx")
 	} else {
@@ -2851,7 +2973,7 @@ func (c *Compiler) emitIOHelpers(w io.Writer) {
 		write(w, "")
 	}
 	if c.usesReadline {
-		if runtime.GOOS == "windows" {
+		if c.goos() == "windows" {
 			c.emitReadlineWindows(w)
 		} else {
 			write(w, "__readline:")
@@ -2861,11 +2983,15 @@ func (c *Compiler) emitIOHelpers(w io.Writer) {
 			write(w, "  movq 0(%rsp), %rax")
 			write(w, fmt.Sprintf("  cmpq $%d, %%rax", ioBufSize))
 			write(w, "  jae .Lrl_done")
-			write(w, "  xorq %rax, %rax", "SYS_read")
 			write(w, "  xorq %rdi, %rdi", "stdin (fd 0)")
 			write(w, "  leaq 8(%rsp), %rsi", "&ch")
 			write(w, "  movq $1, %rdx", "count = 1")
-			write(w, "  syscall")
+			if c.goos() == "darwin" {
+				write(w, "  call _read")
+			} else {
+				write(w, "  xorq %rax, %rax", "SYS_read")
+				write(w, "  syscall")
+			}
 			write(w, "  cmpq $1, %rax", "read 1 byte?")
 			write(w, "  jne .Lrl_done")
 			write(w, "  movzbq 8(%rsp), %rax")
@@ -2905,7 +3031,7 @@ func (c *Compiler) emitIOHelpers(w io.Writer) {
 		}
 	}
 	if c.usesReadFile {
-		if runtime.GOOS == "windows" {
+		if c.goos() == "windows" {
 			c.emitReadFileWindows(w)
 		} else {
 			write(w, "__read_file:")
@@ -2914,8 +3040,12 @@ func (c *Compiler) emitIOHelpers(w io.Writer) {
 			write(w, "  movq %rax, %rdi", "path")
 			write(w, "  xorq %rsi, %rsi", "O_RDONLY")
 			write(w, "  xorq %rdx, %rdx", "mode = 0")
-			write(w, "  movq $2, %rax", "SYS_open")
-			write(w, "  syscall")
+			if c.goos() == "darwin" {
+				write(w, "  call _open")
+			} else {
+				write(w, "  movq $2, %rax", "SYS_open")
+				write(w, "  syscall")
+			}
 			write(w, "  testq %rax, %rax")
 			write(w, "  js __io_err")
 			write(w, "  movq %rax, 0(%rsp)", "spill fd")
@@ -2928,8 +3058,12 @@ func (c *Compiler) emitIOHelpers(w io.Writer) {
 			write(w, "  leaq __iobuf(%rip), %rsi")
 			write(w, "  addq %rcx, %rsi")
 			write(w, "  movq 0(%rsp), %rdi", "fd")
-			write(w, "  xorq %rax, %rax", "SYS_read")
-			write(w, "  syscall")
+			if c.goos() == "darwin" {
+				write(w, "  call _read")
+			} else {
+				write(w, "  xorq %rax, %rax", "SYS_read")
+				write(w, "  syscall")
+			}
 			write(w, "  testq %rax, %rax")
 			write(w, "  js __io_err")
 			write(w, "  jz .Lrf_close")
@@ -2937,8 +3071,12 @@ func (c *Compiler) emitIOHelpers(w io.Writer) {
 			write(w, "  jmp .Lrf_loop")
 			write(w, ".Lrf_close:")
 			write(w, "  movq 0(%rsp), %rdi")
-			write(w, "  movq $3, %rax", "SYS_close")
-			write(w, "  syscall")
+			if c.goos() == "darwin" {
+				write(w, "  call _close")
+			} else {
+				write(w, "  movq $3, %rax", "SYS_close")
+				write(w, "  syscall")
+			}
 			write(w, "  movq 8(%rsp), %rdi")
 			write(w, "  addq $16, %rdi")
 			write(w, "  call __alloc")
@@ -2957,7 +3095,7 @@ func (c *Compiler) emitIOHelpers(w io.Writer) {
 		}
 	}
 	if c.usesWriteFile {
-		if runtime.GOOS == "windows" {
+		if c.goos() == "windows" {
 			c.emitWriteFileWindows(w)
 		} else {
 			write(w, "__write_file:")
@@ -2965,10 +3103,16 @@ func (c *Compiler) emitIOHelpers(w io.Writer) {
 			write(w, "  movq %rsi, 0(%rsp)", "spill content obj")
 			write(w, "  call __cstr_copy", "rax = __pathbuf")
 			write(w, "  movq %rax, %rdi", "path")
-			write(w, "  movq $0x241, %rsi", "O_WRONLY|O_CREAT|O_TRUNC")
-			write(w, "  movq $0x1a4, %rdx", "0644")
-			write(w, "  movq $2, %rax", "SYS_open")
-			write(w, "  syscall")
+			if c.goos() == "darwin" {
+				write(w, "  movq $0x601, %rsi", "O_WRONLY|O_CREAT|O_TRUNC (macOS)")
+				write(w, "  movq $0x1a4, %rdx", "0644")
+				write(w, "  call _open")
+			} else {
+				write(w, "  movq $0x241, %rsi", "O_WRONLY|O_CREAT|O_TRUNC")
+				write(w, "  movq $0x1a4, %rdx", "0644")
+				write(w, "  movq $2, %rax", "SYS_open")
+				write(w, "  syscall")
+			}
 			write(w, "  testq %rax, %rax")
 			write(w, "  js __io_err")
 			write(w, "  movq %rax, 8(%rsp)", "spill fd")
@@ -2977,13 +3121,21 @@ func (c *Compiler) emitIOHelpers(w io.Writer) {
 			write(w, "  movq %rdx, 16(%rsp)", "spill len")
 			write(w, "  leaq 16(%rcx), %rsi", "bytes")
 			write(w, "  movq %rax, %rdi", "fd")
-			write(w, "  movq $1, %rax", "SYS_write")
-			write(w, "  syscall")
+			if c.goos() == "darwin" {
+				write(w, "  call _write")
+			} else {
+				write(w, "  movq $1, %rax", "SYS_write")
+				write(w, "  syscall")
+			}
 			write(w, "  testq %rax, %rax")
 			write(w, "  js __io_err")
 			write(w, "  movq 8(%rsp), %rdi")
-			write(w, "  movq $3, %rax", "SYS_close")
-			write(w, "  syscall")
+			if c.goos() == "darwin" {
+				write(w, "  call _close")
+			} else {
+				write(w, "  movq $3, %rax", "SYS_close")
+				write(w, "  syscall")
+			}
 			write(w, "  movq 16(%rsp), %rax", "return bytes written")
 			write(w, "  addq $24, %rsp")
 			write(w, "  ret")
@@ -3143,7 +3295,7 @@ func (c *Compiler) emitRand(w io.Writer) {
 	if !c.usesRand {
 		return
 	}
-	if runtime.GOOS == "windows" {
+	if c.goos() == "windows" {
 		write(w, "__rand:")
 		write(w, "  subq $40, %rsp", "32 shadow + 8 buffer (RSP 16-aligned)")
 		write(w, "  leaq 32(%rsp), %rcx", "RandomBuffer ptr (above shadow)")
@@ -3153,6 +3305,19 @@ func (c *Compiler) emitRand(w io.Writer) {
 		write(w, "  shrq $1, %rax", "Clear top bit -> non-negative")
 		write(w, "  addq $40, %rsp", "Restore stack")
 		write(w, "  ret", "Return")
+		write(w, "")
+		return
+	}
+	if c.goos() == "darwin" {
+		write(w, "__rand:")
+		write(w, "  subq $24, %rsp", "8B buffer + 16B align")
+		write(w, "  movq %rsp, %rdi", "buf = rsp")
+		write(w, "  movq $8, %rsi", "nbytes = 8")
+		write(w, "  call _arc4random_buf")
+		write(w, "  movq (%rsp), %rax", "Load 8 random bytes")
+		write(w, "  shrq $1, %rax", "Clear top bit -> non-negative")
+		write(w, "  addq $24, %rsp")
+		write(w, "  ret")
 		write(w, "")
 		return
 	}

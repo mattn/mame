@@ -1286,3 +1286,40 @@ println(len(s), len(a), a[0], a[99999], sentinel)
 		t.Errorf("heap growth output = %q, want %q", compOut, want)
 	}
 }
+
+func TestTargetCodegen(t *testing.T) {
+	src := `
+func f(x) { return x + 1 }
+a = [f(1), rand()]
+s = readline()
+write_file("out.txt", read_file("in.txt") + s)
+println(a, arg(1), narg())
+`
+	targets := []struct {
+		goos string
+		want []string
+	}{
+		{"linux", []string{".globl _start", "movq $60, %rax", "SYS_getrandom", "SYS_mmap", "SYS_open"}},
+		{"windows", []string{".globl main", "call ExitProcess", "call SystemFunction036", "call VirtualAlloc", "call CreateFileA"}},
+		{"darwin", []string{".globl _main", "call _exit", "call _arc4random_buf", "call _mmap", "call _open", "0x601"}},
+	}
+	for _, tt := range targets {
+		t.Run(tt.goos, func(t *testing.T) {
+			c := NewCompiler(src)
+			if err := c.LexErr(); err != nil {
+				t.Fatalf("LexErr: %v", err)
+			}
+			c.SetTargetOS(tt.goos)
+			var buf bytes.Buffer
+			if err := c.Compile(&buf); err != nil {
+				t.Fatalf("Compile(%s) failed: %v", tt.goos, err)
+			}
+			asm := buf.String()
+			for _, w := range tt.want {
+				if !strings.Contains(asm, w) {
+					t.Errorf("target %s assembly missing %q", tt.goos, w)
+				}
+			}
+		})
+	}
+}
