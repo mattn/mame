@@ -48,6 +48,7 @@ const (
 	TOK_BITAND_ASSIGN
 	TOK_BITOR_ASSIGN
 	TOK_BITXOR_ASSIGN
+	TOK_COMMA
 	TOK_SEMI
 	TOK_STRING
 	TOK_FNUM
@@ -340,6 +341,11 @@ func (c *Compiler) LexErr() (err error) {
 				continue
 			}
 			c.addToken(start, Token{Type: TOK_GT})
+			c.pos++
+			continue
+		}
+		if ch == ',' {
+			c.addToken(start, Token{Type: TOK_COMMA})
 			c.pos++
 			continue
 		}
