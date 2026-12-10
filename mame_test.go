@@ -994,3 +994,102 @@ func TestErrorLineCol(t *testing.T) {
 		}
 	})
 }
+
+func TestReadlineAndFileIO(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	t.Run("readline", func(t *testing.T) {
+		src := `a = readline(); b = readline(); c = readline(); println(a, "|", b, "|", len(c))`
+		stdinData := "hello\r\nworld\n"
+
+		var evalOut bytes.Buffer
+		ec := NewCompiler(src)
+		ec.in = strings.NewReader(stdinData)
+		ec.out = &evalOut
+		ec.Lex()
+		ec.Eval()
+
+		// Compile and run with stdin
+		cc := NewCompiler(src)
+		cc.Lex()
+		var asm bytes.Buffer
+		if err := cc.Compile(&asm); err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+		asmFile := filepath.Join(tmpDir, "rl.s")
+		objFile := filepath.Join(tmpDir, "rl.o")
+		exeFile := filepath.Join(tmpDir, "rl")
+		if runtime.GOOS == "windows" {
+			exeFile += ".exe"
+		}
+		if err := os.WriteFile(asmFile, asm.Bytes(), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("as", "-64", asmFile, "-o", objFile).CombinedOutput(); err != nil {
+			t.Fatalf("as: %v\n%s", err, out)
+		}
+		ldArgs := []string{objFile, "-o", exeFile}
+		if runtime.GOOS == "windows" {
+			ldArgs = append(ldArgs, "-lkernel32", "-lshell32", "-ladvapi32")
+		}
+		if out, err := exec.Command("ld", ldArgs...).CombinedOutput(); err != nil {
+			t.Fatalf("ld: %v\n%s", err, out)
+		}
+		cmd := exec.Command(exeFile)
+		cmd.Stdin = strings.NewReader(stdinData)
+		var compOut, compErr bytes.Buffer
+		cmd.Stdout = &compOut
+		cmd.Stderr = &compErr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("run: %v\nstderr=%s", err, compErr.String())
+		}
+
+		want := "hello | world | 0\n"
+		if evalOut.String() != want {
+			t.Errorf("eval readline = %q, want %q", evalOut.String(), want)
+		}
+		if compOut.String() != want {
+			t.Errorf("compile readline = %q, want %q", compOut.String(), want)
+		}
+	})
+
+	t.Run("read_write_file", func(t *testing.T) {
+		p := filepath.Join(tmpDir, "sample.txt")
+		src := `n = write_file(arg(1), "hello\nmame!"); s = read_file(arg(1)); println(n, len(s), s == "hello\nmame!")`
+
+		var evalOut bytes.Buffer
+		ec := NewCompiler(src)
+		ec.out = &evalOut
+		ec.Lex()
+		ec.Eval(p)
+
+		p2 := filepath.Join(tmpDir, "sample2.txt")
+		compOut, compErr, err := compileAndRun(t, tmpDir, src, p2)
+		if err != nil {
+			t.Fatalf("compileAndRun failed: %v\nstderr=%s", err, compErr)
+		}
+		want := "11 11 1\n"
+		if evalOut.String() != want {
+			t.Errorf("eval file io = %q, want %q", evalOut.String(), want)
+		}
+		if compOut != want {
+			t.Errorf("compile file io = %q, want %q", compOut, want)
+		}
+	})
+
+	t.Run("read_missing_file_error", func(t *testing.T) {
+		missing := filepath.Join(tmpDir, "does_not_exist.txt")
+		src := `println(read_file(arg(1)))`
+
+		ec := NewCompiler(src)
+		ec.Lex()
+		if _, err := ec.EvalErr(missing); err == nil || !strings.Contains(err.Error(), "io error") {
+			t.Errorf("EvalErr missing file = %v, want io error", err)
+		}
+
+		_, compErr, err := compileAndRun(t, tmpDir, src, missing)
+		if err == nil || !strings.Contains(compErr, "io error") {
+			t.Errorf("compile missing file: err=%v stderr=%q, want io error", err, compErr)
+		}
+	})
+}

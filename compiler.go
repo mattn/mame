@@ -1,6 +1,7 @@
 package mame
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -40,10 +41,16 @@ type Compiler struct {
 	usesStrSubstr      bool
 	usesStrIndex       bool
 	usesChr            bool
+	usesReadline       bool
+	usesReadFile       bool
+	usesWriteFile      bool
+	usesIOErr          bool
 	strLits            []string
 	labelCnt           int
 	loopEndLabels      []string
 	loopContinueLabels []string
+	in                 io.Reader
+	inReader           *bufio.Reader
 	out                io.Writer
 }
 
@@ -58,7 +65,7 @@ type breakSignal struct{ line, col int }
 type continueSignal struct{ line, col int }
 
 func (c *Compiler) usesHeap() bool {
-	return c.usesArg || c.usesIntToStr || c.usesFloatToStr || c.usesStrConcat || c.usesStrSubstr || c.usesChr
+	return c.usesArg || c.usesIntToStr || c.usesFloatToStr || c.usesStrConcat || c.usesStrSubstr || c.usesChr || c.usesReadline || c.usesReadFile
 }
 
 func (c *Compiler) usesFloatRender() bool {
@@ -88,6 +95,7 @@ func (c *Compiler) EvalErr(args ...string) (ret int, err error) {
 	}
 	c.varValues = map[string]Value{}
 	c.args = args
+	c.inReader = nil
 	var result Value
 	defer func() {
 		if r := recover(); r != nil {
@@ -488,6 +496,50 @@ func (c *Compiler) evalExpr(e Expr) Value {
 				r = '\uFFFD'
 			}
 			return strVal(string(r))
+		case "readline":
+			if len(e.Args) != 0 {
+				c.errorAt(e.Line, e.Col, "readline takes 0 args, got %d", len(e.Args))
+			}
+			if c.inReader == nil {
+				r := c.in
+				if r == nil {
+					r = os.Stdin
+				}
+				c.inReader = bufio.NewReader(r)
+			}
+			line, err := c.inReader.ReadString('\n')
+			if err != nil && len(line) == 0 {
+				return strVal("")
+			}
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			return strVal(line)
+		case "read_file":
+			if len(e.Args) != 1 {
+				c.errorAt(e.Line, e.Col, "read_file takes 1 arg, got %d", len(e.Args))
+			}
+			pv := c.evalExpr(e.Args[0])
+			if pv.Tag != TagStr {
+				panic("invalid operand types")
+			}
+			b, err := os.ReadFile(pv.S)
+			if err != nil {
+				panic("io error")
+			}
+			return strVal(string(b))
+		case "write_file":
+			if len(e.Args) != 2 {
+				c.errorAt(e.Line, e.Col, "write_file takes 2 args, got %d", len(e.Args))
+			}
+			pv := c.evalExpr(e.Args[0])
+			cv := c.evalExpr(e.Args[1])
+			if pv.Tag != TagStr || cv.Tag != TagStr {
+				panic("invalid operand types")
+			}
+			if err := os.WriteFile(pv.S, []byte(cv.S), 0644); err != nil {
+				panic("io error")
+			}
+			return intVal(len(cv.S))
 		}
 		c.errorAt(e.Line, e.Col, "unknown function: %s", e.Name)
 	case *StrLit:
@@ -758,6 +810,10 @@ func (c *Compiler) Compile(w io.Writer) (err error) {
 	c.usesStrSubstr = false
 	c.usesStrIndex = false
 	c.usesChr = false
+	c.usesReadline = false
+	c.usesReadFile = false
+	c.usesWriteFile = false
+	c.usesIOErr = false
 	c.usesRand = false
 	c.usesPrintFloat = false
 

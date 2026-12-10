@@ -11,6 +11,8 @@ import (
 const (
 	commentColumn = 32
 	heapSize      = 1 << 20 // 1 MiB bump heap
+	ioBufSize     = 65536
+	pathBufSize   = 4096
 	// floatPrintDigits is the number of fractional digits computed when
 	// rendering a float via print/println/str. Trailing zeros are then
 	// trimmed so "3.0" stays "3.0" but "3.140000..." collapses. 17 is the
@@ -903,6 +905,54 @@ func (c *Compiler) emitCall(w io.Writer, e *CallExpr) {
 		write(w, "  pushq $1", "Tag = STR")
 		write(w, "  pushq %rax")
 		return
+	case "readline":
+		if len(e.Args) != 0 {
+			c.errorAt(e.Line, e.Col, "readline takes 0 args, got %d", len(e.Args))
+		}
+		c.usesReadline = true
+		write(w, "  call __readline")
+		write(w, "  pushq $1", "Tag = STR")
+		write(w, "  pushq %rax")
+		return
+	case "read_file":
+		if len(e.Args) != 1 {
+			c.errorAt(e.Line, e.Col, "read_file takes 1 arg, got %d", len(e.Args))
+		}
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.usesIOErr = true
+		c.usesReadFile = true
+		c.emitExpr(w, e.Args[0])
+		write(w, "  popq %rdi", "path obj")
+		write(w, "  popq %r10", "path tag")
+		write(w, "  cmpq $1, %r10", "STR?")
+		write(w, "  jne __op_type_err")
+		write(w, "  call __read_file")
+		write(w, "  pushq $1", "Tag = STR")
+		write(w, "  pushq %rax")
+		return
+	case "write_file":
+		if len(e.Args) != 2 {
+			c.errorAt(e.Line, e.Col, "write_file takes 2 args, got %d", len(e.Args))
+		}
+		c.usesPanic = true
+		c.usesOpTypeErr = true
+		c.usesIOErr = true
+		c.usesWriteFile = true
+		c.emitExpr(w, e.Args[0])
+		c.emitExpr(w, e.Args[1])
+		write(w, "  popq %rsi", "content obj")
+		write(w, "  popq %r9", "content tag")
+		write(w, "  popq %rdi", "path obj")
+		write(w, "  popq %r10", "path tag")
+		write(w, "  cmpq $1, %r10", "path == STR?")
+		write(w, "  jne __op_type_err")
+		write(w, "  cmpq $1, %r9", "content == STR?")
+		write(w, "  jne __op_type_err")
+		write(w, "  call __write_file")
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq %rax")
+		return
 	case "panic":
 		if len(e.Args) != 1 {
 			panic(fmt.Sprintf("panic takes 1 arg, got %d", len(e.Args)))
@@ -1079,6 +1129,7 @@ func (c *Compiler) compileLinux(w io.Writer) error {
 	c.emitPrintFloat(w)
 	c.emitPrintlnStr(w)
 	c.emitStrHelpers(w)
+	c.emitIOHelpers(w)
 	c.emitRand(w)
 	c.emitData(w)
 	write(w, ".bss")
@@ -1119,6 +1170,7 @@ func (c *Compiler) compileWindows(w io.Writer) error {
 	c.emitPrintFloat(w)
 	c.emitPrintlnStr(w)
 	c.emitStrHelpers(w)
+	c.emitIOHelpers(w)
 	c.emitRand(w)
 	c.emitData(w)
 	write(w, ".bss")
@@ -1126,7 +1178,7 @@ func (c *Compiler) compileWindows(w io.Writer) error {
 		write(w, "buffer:")
 		write(w, fmt.Sprintf(".space %d", numericBufSize()), "buffer for number")
 	}
-	if c.usesPrint || c.usesPrintStr || c.usesArg || c.usesPanic {
+	if c.usesPrint || c.usesPrintStr || c.usesArg || c.usesPanic || c.usesReadline || c.usesReadFile || c.usesWriteFile {
 		write(w, "written:")
 		write(w, ".space 8", "Bytes written")
 	}
@@ -1142,6 +1194,14 @@ func (c *Compiler) compileWindows(w io.Writer) error {
 }
 
 func (c *Compiler) emitHeapBss(w io.Writer) {
+	if c.usesReadline || c.usesReadFile {
+		write(w, "__iobuf:")
+		write(w, fmt.Sprintf(".space %d", ioBufSize), "I/O scratch buffer")
+	}
+	if c.usesReadFile || c.usesWriteFile {
+		write(w, "__pathbuf:")
+		write(w, fmt.Sprintf(".space %d", pathBufSize), "NUL-terminated path buffer")
+	}
 	if !c.usesHeap() {
 		return
 	}
@@ -1556,6 +1616,13 @@ func (c *Compiler) emitPanic(w io.Writer) {
 			write(w, "  jmp __panic", "Tail-call panic")
 			write(w, "")
 		}
+		if c.usesIOErr {
+			write(w, "__io_err:")
+			write(w, "  leaq .Lerr_io(%rip), %rcx", "Buffer")
+			write(w, "  movq $8, %rdx", "Length")
+			write(w, "  jmp __panic", "Tail-call panic")
+			write(w, "")
+		}
 		return
 	}
 	write(w, "__panic:")
@@ -1603,6 +1670,13 @@ func (c *Compiler) emitPanic(w io.Writer) {
 		write(w, "__idx_oob:")
 		write(w, "  leaq .Lerr_idx(%rip), %rdi", "Buffer")
 		write(w, "  movq $18, %rsi", "Length")
+		write(w, "  jmp __panic", "Tail-call panic")
+		write(w, "")
+	}
+	if c.usesIOErr {
+		write(w, "__io_err:")
+		write(w, "  leaq .Lerr_io(%rip), %rdi", "Buffer")
+		write(w, "  movq $8, %rsi", "Length")
 		write(w, "  jmp __panic", "Tail-call panic")
 		write(w, "")
 	}
@@ -2116,6 +2190,308 @@ func (c *Compiler) emitStrHelpers(w io.Writer) {
 	}
 }
 
+func (c *Compiler) emitIOHelpers(w io.Writer) {
+	if c.usesReadFile || c.usesWriteFile {
+		// __cstr_copy(rdi=strObj) -> rax=__pathbuf (NUL-terminated)
+		write(w, "__cstr_copy:")
+		write(w, "  movq 8(%rdi), %rcx", "len")
+		write(w, fmt.Sprintf("  cmpq $%d, %%rcx", pathBufSize), "fit in __pathbuf?")
+		write(w, "  jae __io_err")
+		write(w, "  leaq 16(%rdi), %rsi", "src")
+		write(w, "  leaq __pathbuf(%rip), %rdi", "dst")
+		write(w, "  movq %rdi, %rax", "return ptr")
+		write(w, "  cld")
+		write(w, "  rep movsb")
+		write(w, "  movb $0, (%rdi)", "NUL terminator")
+		write(w, "  ret")
+		write(w, "")
+	}
+	if c.usesReadline {
+		if runtime.GOOS == "windows" {
+			c.emitReadlineWindows(w)
+		} else {
+			write(w, "__readline:")
+			write(w, "  subq $24, %rsp", "0:len 8:ch 16:obj")
+			write(w, "  movq $0, 0(%rsp)", "len = 0")
+			write(w, ".Lrl_loop:")
+			write(w, "  movq 0(%rsp), %rax")
+			write(w, fmt.Sprintf("  cmpq $%d, %%rax", ioBufSize))
+			write(w, "  jae .Lrl_done")
+			write(w, "  xorq %rax, %rax", "SYS_read")
+			write(w, "  xorq %rdi, %rdi", "stdin (fd 0)")
+			write(w, "  leaq 8(%rsp), %rsi", "&ch")
+			write(w, "  movq $1, %rdx", "count = 1")
+			write(w, "  syscall")
+			write(w, "  cmpq $1, %rax", "read 1 byte?")
+			write(w, "  jne .Lrl_done")
+			write(w, "  movzbq 8(%rsp), %rax")
+			write(w, "  cmpb $10, %al", "'\\n'?")
+			write(w, "  je .Lrl_strip_cr")
+			write(w, "  movq 0(%rsp), %rcx")
+			write(w, "  leaq __iobuf(%rip), %rdx")
+			write(w, "  movb %al, (%rdx,%rcx,1)")
+			write(w, "  incq %rcx")
+			write(w, "  movq %rcx, 0(%rsp)")
+			write(w, "  jmp .Lrl_loop")
+			write(w, ".Lrl_strip_cr:")
+			write(w, "  movq 0(%rsp), %rcx")
+			write(w, "  testq %rcx, %rcx")
+			write(w, "  jz .Lrl_done")
+			write(w, "  leaq __iobuf(%rip), %rdx")
+			write(w, "  cmpb $13, -1(%rdx,%rcx,1)", "trailing '\\r'?")
+			write(w, "  jne .Lrl_done")
+			write(w, "  decq %rcx")
+			write(w, "  movq %rcx, 0(%rsp)")
+			write(w, ".Lrl_done:")
+			write(w, "  movq 0(%rsp), %rdi")
+			write(w, "  addq $16, %rdi")
+			write(w, "  call __alloc")
+			write(w, "  movq %rax, 16(%rsp)")
+			write(w, "  movq $0, (%rax)")
+			write(w, "  movq 0(%rsp), %rcx")
+			write(w, "  movq %rcx, 8(%rax)")
+			write(w, "  leaq __iobuf(%rip), %rsi")
+			write(w, "  leaq 16(%rax), %rdi")
+			write(w, "  cld")
+			write(w, "  rep movsb")
+			write(w, "  movq 16(%rsp), %rax")
+			write(w, "  addq $24, %rsp")
+			write(w, "  ret")
+			write(w, "")
+		}
+	}
+	if c.usesReadFile {
+		if runtime.GOOS == "windows" {
+			c.emitReadFileWindows(w)
+		} else {
+			write(w, "__read_file:")
+			write(w, "  subq $24, %rsp", "0:fd 8:total 16:obj")
+			write(w, "  call __cstr_copy", "rax = __pathbuf")
+			write(w, "  movq %rax, %rdi", "path")
+			write(w, "  xorq %rsi, %rsi", "O_RDONLY")
+			write(w, "  xorq %rdx, %rdx", "mode = 0")
+			write(w, "  movq $2, %rax", "SYS_open")
+			write(w, "  syscall")
+			write(w, "  testq %rax, %rax")
+			write(w, "  js __io_err")
+			write(w, "  movq %rax, 0(%rsp)", "spill fd")
+			write(w, "  movq $0, 8(%rsp)", "total = 0")
+			write(w, ".Lrf_loop:")
+			write(w, "  movq 8(%rsp), %rcx")
+			write(w, fmt.Sprintf("  movq $%d, %%rdx", ioBufSize))
+			write(w, "  subq %rcx, %rdx", "remaining")
+			write(w, "  jle .Lrf_close")
+			write(w, "  leaq __iobuf(%rip), %rsi")
+			write(w, "  addq %rcx, %rsi")
+			write(w, "  movq 0(%rsp), %rdi", "fd")
+			write(w, "  xorq %rax, %rax", "SYS_read")
+			write(w, "  syscall")
+			write(w, "  testq %rax, %rax")
+			write(w, "  js __io_err")
+			write(w, "  jz .Lrf_close")
+			write(w, "  addq %rax, 8(%rsp)")
+			write(w, "  jmp .Lrf_loop")
+			write(w, ".Lrf_close:")
+			write(w, "  movq 0(%rsp), %rdi")
+			write(w, "  movq $3, %rax", "SYS_close")
+			write(w, "  syscall")
+			write(w, "  movq 8(%rsp), %rdi")
+			write(w, "  addq $16, %rdi")
+			write(w, "  call __alloc")
+			write(w, "  movq %rax, 16(%rsp)")
+			write(w, "  movq $0, (%rax)")
+			write(w, "  movq 8(%rsp), %rcx")
+			write(w, "  movq %rcx, 8(%rax)")
+			write(w, "  leaq __iobuf(%rip), %rsi")
+			write(w, "  leaq 16(%rax), %rdi")
+			write(w, "  cld")
+			write(w, "  rep movsb")
+			write(w, "  movq 16(%rsp), %rax")
+			write(w, "  addq $24, %rsp")
+			write(w, "  ret")
+			write(w, "")
+		}
+	}
+	if c.usesWriteFile {
+		if runtime.GOOS == "windows" {
+			c.emitWriteFileWindows(w)
+		} else {
+			write(w, "__write_file:")
+			write(w, "  subq $24, %rsp", "0:content 8:fd 16:len")
+			write(w, "  movq %rsi, 0(%rsp)", "spill content obj")
+			write(w, "  call __cstr_copy", "rax = __pathbuf")
+			write(w, "  movq %rax, %rdi", "path")
+			write(w, "  movq $0x241, %rsi", "O_WRONLY|O_CREAT|O_TRUNC")
+			write(w, "  movq $0x1a4, %rdx", "0644")
+			write(w, "  movq $2, %rax", "SYS_open")
+			write(w, "  syscall")
+			write(w, "  testq %rax, %rax")
+			write(w, "  js __io_err")
+			write(w, "  movq %rax, 8(%rsp)", "spill fd")
+			write(w, "  movq 0(%rsp), %rcx", "content obj")
+			write(w, "  movq 8(%rcx), %rdx", "len")
+			write(w, "  movq %rdx, 16(%rsp)", "spill len")
+			write(w, "  leaq 16(%rcx), %rsi", "bytes")
+			write(w, "  movq %rax, %rdi", "fd")
+			write(w, "  movq $1, %rax", "SYS_write")
+			write(w, "  syscall")
+			write(w, "  testq %rax, %rax")
+			write(w, "  js __io_err")
+			write(w, "  movq 8(%rsp), %rdi")
+			write(w, "  movq $3, %rax", "SYS_close")
+			write(w, "  syscall")
+			write(w, "  movq 16(%rsp), %rax", "return bytes written")
+			write(w, "  addq $24, %rsp")
+			write(w, "  ret")
+			write(w, "")
+		}
+	}
+}
+
+func (c *Compiler) emitReadlineWindows(w io.Writer) {
+	write(w, "__readline:")
+	write(w, "  subq $72, %rsp", "shadow(32)+arg5(8)+spills(32)")
+	write(w, "  movq $-10, %rcx", "STD_INPUT_HANDLE")
+	write(w, "  call GetStdHandle")
+	write(w, "  movq %rax, 40(%rsp)", "handle")
+	write(w, "  movq $0, 48(%rsp)", "len = 0")
+	write(w, ".Lrl_loop:")
+	write(w, "  movq 48(%rsp), %rax")
+	write(w, fmt.Sprintf("  cmpq $%d, %%rax", ioBufSize))
+	write(w, "  jae .Lrl_done")
+	write(w, "  movq 40(%rsp), %rcx")
+	write(w, "  leaq 56(%rsp), %rdx", "&ch")
+	write(w, "  movq $1, %r8")
+	write(w, "  leaq written(%rip), %r9")
+	write(w, "  movq $0, 32(%rsp)")
+	write(w, "  call ReadFile")
+	write(w, "  testq %rax, %rax")
+	write(w, "  jz .Lrl_done")
+	write(w, "  movl written(%rip), %eax")
+	write(w, "  testl %eax, %eax")
+	write(w, "  jz .Lrl_done")
+	write(w, "  movzbq 56(%rsp), %rax")
+	write(w, "  cmpb $10, %al")
+	write(w, "  je .Lrl_strip_cr")
+	write(w, "  movq 48(%rsp), %rcx")
+	write(w, "  leaq __iobuf(%rip), %rdx")
+	write(w, "  movb %al, (%rdx,%rcx,1)")
+	write(w, "  incq %rcx")
+	write(w, "  movq %rcx, 48(%rsp)")
+	write(w, "  jmp .Lrl_loop")
+	write(w, ".Lrl_strip_cr:")
+	write(w, "  movq 48(%rsp), %rcx")
+	write(w, "  testq %rcx, %rcx")
+	write(w, "  jz .Lrl_done")
+	write(w, "  leaq __iobuf(%rip), %rdx")
+	write(w, "  cmpb $13, -1(%rdx,%rcx,1)")
+	write(w, "  jne .Lrl_done")
+	write(w, "  decq %rcx")
+	write(w, "  movq %rcx, 48(%rsp)")
+	write(w, ".Lrl_done:")
+	write(w, "  movq 48(%rsp), %rdi")
+	write(w, "  addq $16, %rdi")
+	write(w, "  call __alloc")
+	write(w, "  movq %rax, 64(%rsp)")
+	write(w, "  movq $0, (%rax)")
+	write(w, "  movq 48(%rsp), %rcx")
+	write(w, "  movq %rcx, 8(%rax)")
+	write(w, "  leaq __iobuf(%rip), %rsi")
+	write(w, "  leaq 16(%rax), %rdi")
+	write(w, "  cld")
+	write(w, "  rep movsb")
+	write(w, "  movq 64(%rsp), %rax")
+	write(w, "  addq $72, %rsp")
+	write(w, "  ret")
+	write(w, "")
+}
+
+func (c *Compiler) emitReadFileWindows(w io.Writer) {
+	write(w, "__read_file:")
+	write(w, "  subq $88, %rsp", "shadow+args(56)+spills(32)")
+	write(w, "  call __cstr_copy")
+	write(w, "  movq %rax, %rcx", "lpFileName")
+	write(w, "  movl $0x80000000, %edx", "GENERIC_READ")
+	write(w, "  movq $1, %r8", "FILE_SHARE_READ")
+	write(w, "  xorq %r9, %r9", "NULL")
+	write(w, "  movq $3, 32(%rsp)", "OPEN_EXISTING")
+	write(w, "  movq $0x80, 40(%rsp)", "FILE_ATTRIBUTE_NORMAL")
+	write(w, "  movq $0, 48(%rsp)", "NULL")
+	write(w, "  call CreateFileA")
+	write(w, "  cmpq $-1, %rax")
+	write(w, "  je __io_err")
+	write(w, "  movq %rax, 56(%rsp)", "handle")
+	write(w, "  movq $0, 64(%rsp)", "total = 0")
+	write(w, ".Lrf_loop:")
+	write(w, "  movq 64(%rsp), %rcx")
+	write(w, fmt.Sprintf("  movq $%d, %%r8", ioBufSize))
+	write(w, "  subq %rcx, %r8")
+	write(w, "  jle .Lrf_close")
+	write(w, "  leaq __iobuf(%rip), %rdx")
+	write(w, "  addq %rcx, %rdx")
+	write(w, "  movq 56(%rsp), %rcx")
+	write(w, "  leaq written(%rip), %r9")
+	write(w, "  movq $0, 32(%rsp)")
+	write(w, "  call ReadFile")
+	write(w, "  testq %rax, %rax")
+	write(w, "  jz .Lrf_close")
+	write(w, "  movl written(%rip), %eax")
+	write(w, "  testl %eax, %eax")
+	write(w, "  jz .Lrf_close")
+	write(w, "  addq %rax, 64(%rsp)")
+	write(w, "  jmp .Lrf_loop")
+	write(w, ".Lrf_close:")
+	write(w, "  movq 56(%rsp), %rcx")
+	write(w, "  call CloseHandle")
+	write(w, "  movq 64(%rsp), %rdi")
+	write(w, "  addq $16, %rdi")
+	write(w, "  call __alloc")
+	write(w, "  movq %rax, 72(%rsp)")
+	write(w, "  movq $0, (%rax)")
+	write(w, "  movq 64(%rsp), %rcx")
+	write(w, "  movq %rcx, 8(%rax)")
+	write(w, "  leaq __iobuf(%rip), %rsi")
+	write(w, "  leaq 16(%rax), %rdi")
+	write(w, "  cld")
+	write(w, "  rep movsb")
+	write(w, "  movq 72(%rsp), %rax")
+	write(w, "  addq $88, %rsp")
+	write(w, "  ret")
+	write(w, "")
+}
+
+func (c *Compiler) emitWriteFileWindows(w io.Writer) {
+	write(w, "__write_file:")
+	write(w, "  subq $88, %rsp", "shadow+args(56)+spills(32)")
+	write(w, "  movq %rsi, 56(%rsp)", "content obj")
+	write(w, "  call __cstr_copy")
+	write(w, "  movq %rax, %rcx", "lpFileName")
+	write(w, "  movq $0x40000000, %rdx", "GENERIC_WRITE")
+	write(w, "  xorq %r8, %r8")
+	write(w, "  xorq %r9, %r9")
+	write(w, "  movq $2, 32(%rsp)", "CREATE_ALWAYS")
+	write(w, "  movq $0x80, 40(%rsp)", "FILE_ATTRIBUTE_NORMAL")
+	write(w, "  movq $0, 48(%rsp)")
+	write(w, "  call CreateFileA")
+	write(w, "  cmpq $-1, %rax")
+	write(w, "  je __io_err")
+	write(w, "  movq %rax, 64(%rsp)", "handle")
+	write(w, "  movq 56(%rsp), %r10", "content obj")
+	write(w, "  movq 8(%r10), %r8", "len")
+	write(w, "  movq %r8, 72(%rsp)", "spill len")
+	write(w, "  leaq 16(%r10), %rdx", "bytes")
+	write(w, "  movq %rax, %rcx", "handle")
+	write(w, "  leaq written(%rip), %r9")
+	write(w, "  movq $0, 32(%rsp)")
+	write(w, "  call WriteFile")
+	write(w, "  movq 64(%rsp), %rcx")
+	write(w, "  call CloseHandle")
+	write(w, "  movq 72(%rsp), %rax", "return len")
+	write(w, "  addq $88, %rsp")
+	write(w, "  ret")
+	write(w, "")
+}
+
 // __rand() -> rax = non-negative 63-bit random int. Linux: SYS_getrandom
 // (318) into an 8-byte stack buffer. Windows: SystemFunction036 (RtlGenRandom)
 // from advapi32.dll. Top bit is cleared so the result fits in a signed int.
@@ -2151,7 +2527,7 @@ func (c *Compiler) emitRand(w io.Writer) {
 }
 
 func (c *Compiler) emitData(w io.Writer) {
-	if len(c.strLits) == 0 && !c.usesPrintStr && !c.usesArg && !c.usesPanic && !c.usesStrToFloat && !c.usesFloatRender() && !c.usesOpTypeErr && !c.usesNegShift && !c.usesSqrtNeg && !c.usesIdxOob {
+	if len(c.strLits) == 0 && !c.usesPrintStr && !c.usesArg && !c.usesPanic && !c.usesStrToFloat && !c.usesFloatRender() && !c.usesOpTypeErr && !c.usesNegShift && !c.usesSqrtNeg && !c.usesIdxOob && !c.usesIOErr {
 		return
 	}
 	write(w, ".data")
@@ -2192,6 +2568,10 @@ func (c *Compiler) emitData(w io.Writer) {
 	if c.usesIdxOob {
 		write(w, ".Lerr_idx:")
 		write(w, `.ascii "index out of range"`)
+	}
+	if c.usesIOErr {
+		write(w, ".Lerr_io:")
+		write(w, `.ascii "io error"`)
 	}
 	if c.usesStrToFloat {
 		write(w, ".Lerr_float:")
