@@ -32,10 +32,11 @@ type Compiler struct {
 	usesPanic      bool
 	usesOpTypeErr  bool
 	usesNegShift   bool
-	strLits        []string
-	labelCnt       int
-	loopEndLabels  []int
-	out            io.Writer
+	strLits            []string
+	labelCnt           int
+	loopEndLabels      []string
+	loopContinueLabels []string
+	out                io.Writer
 }
 
 func (c *Compiler) evalOut() io.Writer {
@@ -46,6 +47,7 @@ func (c *Compiler) evalOut() io.Writer {
 }
 
 type breakSignal struct{}
+type continueSignal struct{}
 
 func (c *Compiler) usesHeap() bool {
 	return c.usesArg || c.usesIntToStr || c.usesFloatToStr
@@ -74,6 +76,9 @@ func (c *Compiler) Eval(args ...string) int {
 			if _, ok := r.(breakSignal); ok {
 				panic("break outside of loop")
 			}
+			if _, ok := r.(continueSignal); ok {
+				panic("continue outside of loop")
+			}
 			panic(r)
 		}
 	}()
@@ -94,7 +99,7 @@ func (c *Compiler) evalStmt(s Stmt) Value {
 	case *IfStmt:
 		var result Value
 		var branch []Stmt
-		if c.evalExpr(s.Cond).I != 0 {
+		if isTruthy(c.evalExpr(s.Cond)) {
 			branch = s.Then
 		} else {
 			branch = s.Else
@@ -113,15 +118,58 @@ func (c *Compiler) evalStmt(s Stmt) Value {
 					}
 				}
 			}()
-			for c.evalExpr(s.Cond).I != 0 {
-				for _, t := range s.Body {
-					result = c.evalStmt(t)
+			for isTruthy(c.evalExpr(s.Cond)) {
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							if _, ok := r.(continueSignal); !ok {
+								panic(r)
+							}
+						}
+					}()
+					for _, t := range s.Body {
+						result = c.evalStmt(t)
+					}
+				}()
+			}
+		}()
+		return result
+	case *ForStmt:
+		var result Value
+		if s.Init != nil {
+			c.evalStmt(s.Init)
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if _, ok := r.(breakSignal); !ok {
+						panic(r)
+					}
+				}
+			}()
+			for s.Cond == nil || isTruthy(c.evalExpr(s.Cond)) {
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							if _, ok := r.(continueSignal); !ok {
+								panic(r)
+							}
+						}
+					}()
+					for _, t := range s.Body {
+						result = c.evalStmt(t)
+					}
+				}()
+				if s.Post != nil {
+					c.evalStmt(s.Post)
 				}
 			}
 		}()
 		return result
 	case *BreakStmt:
 		panic(breakSignal{})
+	case *ContinueStmt:
+		panic(continueSignal{})
 	}
 	panic("unknown stmt")
 }
@@ -259,18 +307,34 @@ func (c *Compiler) evalExpr(e Expr) Value {
 		return strVal(e.Value)
 	case *UnaryOp:
 		v := c.evalExpr(e.X)
-		if e.Op != TOK_MINUS {
+		switch e.Op {
+		case TOK_NOT:
+			return boolVal(!isTruthy(v))
+		case TOK_MINUS:
+			switch v.Tag {
+			case TagInt:
+				return intVal(-v.I)
+			case TagFloat:
+				return floatVal(-v.F)
+			default:
+				panic("invalid operand types")
+			}
+		default:
 			panic("unknown unary op")
 		}
-		switch v.Tag {
-		case TagInt:
-			return intVal(-v.I)
-		case TagFloat:
-			return floatVal(-v.F)
-		default:
-			panic("invalid operand types")
-		}
 	case *BinOp:
+		if e.Op == TOK_AND {
+			if !isTruthy(c.evalExpr(e.L)) {
+				return intVal(0)
+			}
+			return boolVal(isTruthy(c.evalExpr(e.R)))
+		}
+		if e.Op == TOK_OR {
+			if isTruthy(c.evalExpr(e.L)) {
+				return intVal(1)
+			}
+			return boolVal(isTruthy(c.evalExpr(e.R)))
+		}
 		l := c.evalExpr(e.L)
 		r := c.evalExpr(e.R)
 		if l.Tag == TagStr || r.Tag == TagStr {
@@ -367,6 +431,17 @@ func boolVal(b bool) Value {
 	return intVal(0)
 }
 
+func isTruthy(v Value) bool {
+	switch v.Tag {
+	case TagFloat:
+		return v.F != 0.0
+	case TagStr:
+		return len(v.S) != 0
+	default:
+		return v.I != 0
+	}
+}
+
 // formatFloatMame renders a float using floatPrintDigits fractional digits,
 // then trims trailing zeros while keeping at least one digit after '.'. The
 // asm renderer in codegen.go uses the same rule.
@@ -432,6 +507,8 @@ func (c *Compiler) Compile(w io.Writer) error {
 	c.vars = map[string]bool{}
 	c.strLits = nil
 	c.labelCnt = 0
+	c.loopEndLabels = nil
+	c.loopContinueLabels = nil
 	c.usesPanic = false
 	c.usesOpTypeErr = false
 	c.usesNegShift = false

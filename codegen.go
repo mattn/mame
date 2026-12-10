@@ -85,40 +85,101 @@ func (c *Compiler) emitStmt(w io.Writer, s Stmt) {
 		c.emitIf(w, s)
 	case *WhileStmt:
 		c.emitWhile(w, s)
+	case *ForStmt:
+		c.emitFor(w, s)
 	case *BreakStmt:
 		if len(c.loopEndLabels) == 0 {
 			panic("break outside of loop")
 		}
-		id := c.loopEndLabels[len(c.loopEndLabels)-1]
-		write(w, fmt.Sprintf("  jmp .Lwhile_end_%d", id), "break")
+		lbl := c.loopEndLabels[len(c.loopEndLabels)-1]
+		write(w, fmt.Sprintf("  jmp %s", lbl), "break")
+	case *ContinueStmt:
+		if len(c.loopContinueLabels) == 0 {
+			panic("continue outside of loop")
+		}
+		lbl := c.loopContinueLabels[len(c.loopContinueLabels)-1]
+		write(w, fmt.Sprintf("  jmp %s", lbl), "continue")
 	}
+}
+
+// emitPopTruthy pops a 16-byte tagged slot and sets RAX to 0 (falsy) or 1
+// (truthy), leaving ZF set according to RAX.
+// Truthiness: INT != 0, FLOAT != ±0.0, STR len != 0.
+func (c *Compiler) emitPopTruthy(w io.Writer) {
+	id := c.labelCnt
+	c.labelCnt++
+	write(w, "  popq %rax", "Pop payload")
+	write(w, "  popq %r10", "Pop tag")
+	write(w, "  testq %r10, %r10", "INT?")
+	write(w, fmt.Sprintf("  jz .Ltr_check_%d", id))
+	write(w, "  cmpq $1, %r10", "STR?")
+	write(w, fmt.Sprintf("  je .Ltr_str_%d", id))
+	write(w, "  shlq $1, %rax", "FLOAT: drop sign bit (+0.0/-0.0 -> 0)")
+	write(w, fmt.Sprintf("  jmp .Ltr_check_%d", id))
+	write(w, fmt.Sprintf(".Ltr_str_%d:", id))
+	write(w, "  movq 8(%rax), %rax", "STR: len")
+	write(w, fmt.Sprintf(".Ltr_check_%d:", id))
+	write(w, "  testq %rax, %rax")
+	write(w, "  setne %al")
+	write(w, "  movzbq %al, %rax")
+	write(w, "  testq %rax, %rax")
 }
 
 func (c *Compiler) emitWhile(w io.Writer, s *WhileStmt) {
 	id := c.labelCnt
 	c.labelCnt++
-	write(w, fmt.Sprintf(".Lwhile_top_%d:", id))
+	topLabel := fmt.Sprintf(".Lwhile_top_%d", id)
+	endLabel := fmt.Sprintf(".Lwhile_end_%d", id)
+	write(w, topLabel+":")
 	c.emitExpr(w, s.Cond)
-	write(w, "  popq %rax", "Pop condition payload")
-	write(w, "  addq $8, %rsp", "Discard tag")
-	write(w, "  testq %rax, %rax", "Test condition")
-	write(w, fmt.Sprintf("  jz .Lwhile_end_%d", id), "False -> exit loop")
-	c.loopEndLabels = append(c.loopEndLabels, id)
+	c.emitPopTruthy(w)
+	write(w, fmt.Sprintf("  jz %s", endLabel), "False -> exit loop")
+	c.loopContinueLabels = append(c.loopContinueLabels, topLabel)
+	c.loopEndLabels = append(c.loopEndLabels, endLabel)
 	for _, t := range s.Body {
 		c.emitStmt(w, t)
 	}
+	c.loopContinueLabels = c.loopContinueLabels[:len(c.loopContinueLabels)-1]
 	c.loopEndLabels = c.loopEndLabels[:len(c.loopEndLabels)-1]
-	write(w, fmt.Sprintf("  jmp .Lwhile_top_%d", id), "Loop back")
-	write(w, fmt.Sprintf(".Lwhile_end_%d:", id))
+	write(w, fmt.Sprintf("  jmp %s", topLabel), "Loop back")
+	write(w, endLabel+":")
+}
+
+func (c *Compiler) emitFor(w io.Writer, s *ForStmt) {
+	id := c.labelCnt
+	c.labelCnt++
+	topLabel := fmt.Sprintf(".Lfor_top_%d", id)
+	postLabel := fmt.Sprintf(".Lfor_post_%d", id)
+	endLabel := fmt.Sprintf(".Lfor_end_%d", id)
+	if s.Init != nil {
+		c.emitStmt(w, s.Init)
+	}
+	write(w, topLabel+":")
+	if s.Cond != nil {
+		c.emitExpr(w, s.Cond)
+		c.emitPopTruthy(w)
+		write(w, fmt.Sprintf("  jz %s", endLabel), "False -> exit loop")
+	}
+	c.loopContinueLabels = append(c.loopContinueLabels, postLabel)
+	c.loopEndLabels = append(c.loopEndLabels, endLabel)
+	for _, t := range s.Body {
+		c.emitStmt(w, t)
+	}
+	c.loopContinueLabels = c.loopContinueLabels[:len(c.loopContinueLabels)-1]
+	c.loopEndLabels = c.loopEndLabels[:len(c.loopEndLabels)-1]
+	write(w, postLabel+":")
+	if s.Post != nil {
+		c.emitStmt(w, s.Post)
+	}
+	write(w, fmt.Sprintf("  jmp %s", topLabel), "Loop back")
+	write(w, endLabel+":")
 }
 
 func (c *Compiler) emitIf(w io.Writer, s *IfStmt) {
 	id := c.labelCnt
 	c.labelCnt++
 	c.emitExpr(w, s.Cond)
-	write(w, "  popq %rax", "Pop condition payload")
-	write(w, "  addq $8, %rsp", "Discard tag")
-	write(w, "  testq %rax, %rax", "Test condition")
+	c.emitPopTruthy(w)
 	if len(s.Else) > 0 {
 		write(w, fmt.Sprintf("  jz .Lif_else_%d", id), "False -> else")
 		for _, t := range s.Then {
@@ -196,6 +257,14 @@ func (c *Compiler) emitExpr(w io.Writer, e Expr) {
 // emitUnaryOp evaluates X, then dispatches at runtime: INT -> negq;
 // FLOAT -> toggle sign bit; STR -> __op_type_err.
 func (c *Compiler) emitUnaryOp(w io.Writer, e *UnaryOp) {
+	if e.Op == TOK_NOT {
+		c.emitExpr(w, e.X)
+		c.emitPopTruthy(w)
+		write(w, "  xorq $1, %rax", "Logical NOT")
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq %rax")
+		return
+	}
 	if e.Op != TOK_MINUS {
 		panic("unknown unary op")
 	}
@@ -234,6 +303,40 @@ func (c *Compiler) emitCmpSet(w io.Writer, setcc, comment string) {
 // -> __op_type_err. Comparisons always produce INT (0/1); arithmetic produces
 // FLOAT only on the promotion path.
 func (c *Compiler) emitBinOp(w io.Writer, e *BinOp) {
+	if e.Op == TOK_AND {
+		id := c.labelCnt
+		c.labelCnt++
+		c.emitExpr(w, e.L)
+		c.emitPopTruthy(w)
+		write(w, fmt.Sprintf("  jz .Land_false_%d", id), "Short-circuit &&")
+		c.emitExpr(w, e.R)
+		c.emitPopTruthy(w)
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq %rax")
+		write(w, fmt.Sprintf("  jmp .Land_done_%d", id))
+		write(w, fmt.Sprintf(".Land_false_%d:", id))
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq $0", "False")
+		write(w, fmt.Sprintf(".Land_done_%d:", id))
+		return
+	}
+	if e.Op == TOK_OR {
+		id := c.labelCnt
+		c.labelCnt++
+		c.emitExpr(w, e.L)
+		c.emitPopTruthy(w)
+		write(w, fmt.Sprintf("  jnz .Lor_true_%d", id), "Short-circuit ||")
+		c.emitExpr(w, e.R)
+		c.emitPopTruthy(w)
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq %rax")
+		write(w, fmt.Sprintf("  jmp .Lor_done_%d", id))
+		write(w, fmt.Sprintf(".Lor_true_%d:", id))
+		write(w, "  pushq $0", "Tag = INT")
+		write(w, "  pushq $1", "True")
+		write(w, fmt.Sprintf(".Lor_done_%d:", id))
+		return
+	}
 	c.emitExpr(w, e.L)
 	c.emitExpr(w, e.R)
 	write(w, "  popq %rax", "R payload")
